@@ -58,7 +58,8 @@ k.section("A question over your hashes (needs a model; valkey-search is optional
 for i, (age, name, city) in enumerate([(25, "ann", "london"), (31, "bob", "paris"), (47, "cy", "london"), (52, "di", "berlin")]):
     k.call("HSET", "demo:people:%d" % i, "age", age, "name", name, "city", city)
 # MODE SCAN never needs valkey-search: the model writes a small JSON filter and the module scans the keys under the prefix, as you.
-r = k.optional_js("DATA_ANALYST in scan mode", A + "DATA_ANALYST", "demo:people:", "who is older than thirty?", "MODE", "SCAN")
+# The filter is run only with AUTO_EXECUTE yes; without it the agent returns the filter for you to inspect.
+r = k.optional_js("DATA_ANALYST in scan mode", A + "DATA_ANALYST", "demo:people:", "who is older than thirty?", "MODE", "SCAN", "AUTO_EXECUTE", "yes")
 if r is not None:
     k.show("the filter the model wrote", r["generated_query"])
     k.show("rows", ", ".join(sorted(x["key"] for x in r["result_json"]["rows"])) or "(none)")

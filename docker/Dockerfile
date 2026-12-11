@@ -57,9 +57,21 @@ FROM ${BASE_IMAGE} AS builder
 RUN if command -v apk >/dev/null 2>&1; then \
         apk add --no-cache build-base musl-dev binutils file openssl-dev ; \
     elif command -v dnf >/dev/null 2>&1; then \
-        dnf install -y --setopt=install_weak_deps=False --enablerepo=crb \
-            gcc gcc-c++ libstdc++-static make binutils file openssl-devel \
-        && dnf clean all ; \
+        # A mirror can be briefly inconsistent: openssl-devel reaches AppStream before the
+        # openssl-libs it names reaches the BaseOS mirror, and dnf then has no candidate at
+        # all ("nothing provides openssl-libs(x86-64) = 1:3.5.10-1.el9_9"). --nobest takes
+        # the newest pair the mirror can satisfy, and the retry waits for the mirror to
+        # catch up when it has no consistent pair yet.
+        for attempt in 1 2 3 4 5; do \
+            dnf install -y --setopt=install_weak_deps=False --nobest --enablerepo=crb \
+                gcc gcc-c++ libstdc++-static make binutils file openssl-devel \
+            && break ; \
+            echo "dnf install failed (attempt ${attempt}): refreshing the metadata and retrying" ; \
+            dnf clean all ; sleep 20 ; \
+        done ; \
+        rpm -q openssl-devel >/dev/null \
+        || { echo "ERROR: openssl-devel could not be installed from the mirror" >&2 ; exit 1 ; } ; \
+        dnf clean all ; \
     else \
         yum install -y gcc gcc-c++ libstdc++-static make binutils file openssl-devel ; \
     fi
@@ -157,9 +169,21 @@ ARG LIBC_KIND
 RUN if command -v apk >/dev/null 2>&1; then \
         apk add --no-cache build-base binutils openssl-dev python3 ; \
     else \
-        dnf install -y --setopt=install_weak_deps=False --enablerepo=crb \
-            gcc make binutils openssl-devel python3 \
-        && dnf clean all ; \
+        # A mirror can be briefly inconsistent: openssl-devel reaches AppStream before the
+        # openssl-libs it names reaches the BaseOS mirror, and dnf then has no candidate at
+        # all ("nothing provides openssl-libs(x86-64) = 1:3.5.10-1.el9_9"). --nobest takes
+        # the newest pair the mirror can satisfy, and the retry waits for the mirror to
+        # catch up when it has no consistent pair yet.
+        for attempt in 1 2 3 4 5; do \
+            dnf install -y --setopt=install_weak_deps=False --nobest --enablerepo=crb \
+                gcc make binutils openssl-devel python3 \
+            && break ; \
+            echo "dnf install failed (attempt ${attempt}): refreshing the metadata and retrying" ; \
+            dnf clean all ; sleep 20 ; \
+        done ; \
+        rpm -q openssl-devel >/dev/null \
+        || { echo "ERROR: openssl-devel could not be installed from the mirror" >&2 ; exit 1 ; } ; \
+        dnf clean all ; \
     fi
 WORKDIR /build
 COPY include/ /build/include/

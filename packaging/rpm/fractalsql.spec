@@ -2,7 +2,7 @@
 %global confdir  /etc/valkey/modules-available
 
 Name:           fractalsql-valkey
-Version:        2.0.3
+Version:        2.0.4
 Release:        1%{?dist}
 Summary:        Stochastic Fractal Search module for Valkey
 
@@ -106,6 +106,8 @@ Verify:
 EOF
 
 %changelog
+* Thu Dec 10 2026 FractalSQLabs - 2.0.4-1
+- Release.
 * Wed Nov 25 2026 FractalSQLabs - 2.0.3-1
 - 2.0.3 release.
 * Tue Nov 17 2026 FractalSQLabs - 2.0.2-1

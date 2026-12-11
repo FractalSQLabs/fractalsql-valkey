@@ -316,6 +316,7 @@ fi_write_key(RedisModuleCtx *ctx, const char *key, const void *val, size_t len)
     if (kh == NULL) { RedisModule_FreeString(ctx, ks); return -1; }
     RedisModuleString *vs = RedisModule_CreateString(ctx, (const char *) val, len);
     int rc = (vs == NULL) ? -1 : RedisModule_StringSet(kh, vs);
+    if (vs != NULL) RedisModule_FreeString(ctx, vs);      /* StringSet copies the value: the string is still ours */
     RedisModule_CloseKey(kh);
     RedisModule_FreeString(ctx, ks);
     if (rc != REDISMODULE_OK) return -1;

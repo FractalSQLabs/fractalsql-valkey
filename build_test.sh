@@ -161,7 +161,7 @@ if [ -z "${FSQL_FENCED:-}" ] && [ "${FSQL_NO_CGROUP:-0}" != 1 ] && [ "$(uname -s
 fi
 cd "$HERE"
 
-ALL_GATES=(01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20 22 23 24 25 26 27 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46)
+ALL_GATES=(01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20 22 23 24 25 26 27 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48)
 MCP_GATES=(22 23 24 25 26 27 30 31)   # --gate mcp
 FUZZ_GATES=(21 29)                    # --fuzz
 QUICK_GATES=(01 02)
@@ -673,6 +673,7 @@ gate_09_limits() {
   expect_load_refused "unknown option" bogus 1
   expect_load_refused "option without a value" threads
   expect_load_refused "agent-partial-reasoning-fail needs yes or no" agent-partial-reasoning-fail maybe
+  expect_load_refused "auto-execute needs on or off" auto-execute strict
   expect_load_refused "zero max-sessions" max-sessions 0
   expect_load_refused "too many max-sessions" max-sessions 5000
   expect_load_refused "non-numeric max-sessions" max-sessions lots
@@ -1099,6 +1100,12 @@ gate_41_analyst_scan() {
     fi
   else
     fail "41 analyst_scan: the server did not start with the daemon configured"
+  fi
+  # auto-execute off: the operator refuses every request to run a generated query
+  if spawn_server scan_off daemon-socket "$D_SOCK" daemon-key-file "$D_KEY" daemon-timeout-s 20 auto-execute off; then
+    FSQL_PHASE=execution_off FSQL_MOCK_LOG="$TMPROOT/mock_llm.log" run_py_gate 41 analyst_scan "$SP_PORT" "$SP_PID" "$SP_LOG"
+  else
+    fail "41 analyst_scan: the server did not start with auto-execute off"
   fi
 }
 
@@ -1563,6 +1570,78 @@ gate_44_id_emission() {
   fi
 }
 
+# 47 work_limits: the host's work limits. The engine holds them
+# process-wide and reads them once, at start-up, so the daemon is started
+# with the variable and the limit is in force for every client of it.
+gate_47_work_limits() {
+  if [ -z "$(find_daemon)" ]; then
+    skip "47 work_limits (no fractalsqld: pass --fractalsqld PATH, set FSQL_DAEMON, or run make -C service daemon)"; return
+  fi
+  start_mock_llm || { fail "47 work_limits: the mock LLM did not start"; return; }
+  start_daemon community || { fail "47 work_limits: fractalsqld did not start"; return; }
+  spawn_server limits daemon-socket "$D_SOCK" daemon-key-file "$D_KEY" daemon-timeout-s 20 agent-use-index yes \
+    || { fail "47 work_limits: could not start the server with the daemon configured"; return; }
+  local sport="$SP_PORT" spid="$SP_PID" slog="$SP_LOG"
+  FSQL_PHASE=up run_py_gate 47 work_limits "$sport" "$spid" "$slog"
+  # A lowered limit refuses the search. The search runs in the module, and the
+  # module is loaded into the server process, so the server is restarted with
+  # the variable: the limit is read from that process's environment, once,
+  # when the module loads.
+  stop_server "$spid"
+  if ! FRACTALSQL_SEARCH_WORK_LIMIT=1 spawn_server limits daemon-socket "$D_SOCK" \
+        daemon-key-file "$D_KEY" daemon-timeout-s 20 agent-use-index yes; then
+    fail "47 work_limits: the server did not start with a lowered limit"; return
+  fi
+  sport="$SP_PORT" spid="$SP_PID" slog="$SP_LOG"
+  FSQL_PHASE=limits run_py_gate 47 work_limits "$sport" "$spid" "$slog"
+  stop_server "$spid"
+  return 0
+}
+
+# 48 work_limit_record: the work limits in force are recorded in the daemon's
+# audit chain, so a change of a bound is attributable from the chain alone: one
+# entry per limit whose value differs from its default, naming the limit, the
+# value, the default and the ceiling. The module reads the limits when it loads
+# and holds the record until a call reaches the daemon.
+gate_48_work_limit_record() {
+  if [ -z "$(find_daemon)" ]; then
+    skip "48 work_limit_record (no fractalsqld: pass --fractalsqld PATH, set FSQL_DAEMON, or run make -C service daemon)"; return
+  fi
+  local plat ent
+  plat="$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
+  ent="${FSQL_ENTERPRISE_LIB:-$HERE/include/$plat/libfractalsql-enterprise-sovereign-c.so}"
+  if [ ! -f "$ent" ]; then
+    ent="$TMPROOT/mock_enterprise_core.so"
+    cc -shared -fPIC -std=c99 -I"$HERE/include/$plat" -I"$HERE/include" "$HERE/tests/mock_enterprise_core.c" -o "$ent" 2>"$TMPROOT/mock_ent_build.log" \
+      || { cat "$TMPROOT/mock_ent_build.log" >&2; fail "48 work_limit_record: the mock enterprise core did not build"; return; }
+  fi
+  rm -f "$TMPROOT/ledger48.dat" "$TMPROOT/ledger48.dat.csv" "$TMPROOT/ledger48.dat.head"
+  FRACTALSQL_ENTERPRISE_LIB="$ent" FRACTALSQL_ENTERPRISE_LEDGER_PATH="$TMPROOT/ledger48.dat" start_daemon ledger48 \
+    || { fail "48 work_limit_record: fractalsqld did not start with the enterprise library"; return; }
+  # A raised limit, so the record has something to say: the module reads the
+  # limits from its environment, once, when it loads.
+  if FRACTALSQL_FINGERPRINT_WORK_LIMIT=1073741824 spawn_server ledger48 daemon-socket "$D_SOCK" daemon-key-file "$D_KEY" daemon-timeout-s 20; then
+    run_py_gate 48 work_limit_record "$SP_PORT" "$SP_PID" "$SP_LOG"
+  else
+    fail "48 work_limit_record: could not start the server with the daemon configured"
+  fi
+  if [ ! -f "$TMPROOT/ledger48.dat" ]; then
+    fail "48 work_limit_record: the daemon wrote no ledger"
+    return 0
+  fi
+  if grep -aFq '"type":"work_limit"' "$TMPROOT/ledger48.dat"; then
+    pass "48 work_limit_record: the work limits in force are recorded in the audit chain"
+  else
+    fail "48 work_limit_record: the chain holds no work_limit record"
+  fi
+  if grep -aFq '"limit":"fingerprint_work","value":1073741824,"default":268435456,"ceiling":4294967296' "$TMPROOT/ledger48.dat"; then
+    pass "48 work_limit_record: the record names the limit, the value, the default and the ceiling"
+  else
+    fail "48 work_limit_record: the record does not name the bounds"
+  fi
+  return 0
+}
+
 gate_45_oom_sweep() {
   if [ -z "$(find_daemon)" ]; then skip "45 oom_sweep (no fractalsqld)"; return; fi
   [ -f "$HERE/tests/vk_oom_sweep.py" ] || { skip "45 oom_sweep (tests/vk_oom_sweep.py not present)"; return; }
@@ -1813,6 +1892,8 @@ if [ "$need_server" -eq 1 ]; then
         44) gate_44_id_emission ;;
         45) gate_45_oom_sweep ;;
         46) gate_46_kit_mutation ;;
+        47) gate_47_work_limits ;;
+        48) gate_48_work_limit_record ;;
       esac
     done
   fi

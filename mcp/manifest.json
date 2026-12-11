@@ -110,7 +110,7 @@
       "name": "fractal_agent_recommend_diverse"
     },
     {
-      "description": "Natural-language question over hashes: the model writes a filter, the module validates and runs it under YOUR ACL, and the model analyses the rows. Uses a valkey-search index when it is loaded, otherwise scans the keys under a prefix. Needs a model.",
+      "description": "Natural-language question over hashes: the model writes a filter and the module validates it. With auto_execute=true the module runs it under YOUR ACL and the model analyses the rows; otherwise the filter is returned for inspection and result_json and analysis are null. A module loaded with auto-execute off refuses auto_execute=true. Uses a valkey-search index when it is loaded, otherwise scans the keys under a prefix. Needs a model.",
       "name": "fractal_agent_data_analyst"
     },
     {
@@ -378,5 +378,5 @@
       "name": "fractal_version"
     }
   ],
-  "version": "2.0.3"
+  "version": "2.0.4"
 }

@@ -276,16 +276,18 @@ FRACTAL.AGENT.RECOMMEND_DIVERSE catalog_key query [K n] [IDS hash]
 **Notes.** Category: `@read`.
 
 ### Data analyst: `FRACTAL.AGENT.DATA_ANALYST`
-**Problem it solves.** Answer a plain-language question about your hashes: the model writes a filter, the module runs it, and the model reads the result. It works two ways. With [valkey-search](https://github.com/valkey-io/valkey-search) loaded it queries an index (fast, with a real secondary index). Without it, it scans the keys under a prefix and applies the filter itself (bounded, no extra module).
+**Problem it solves.** Answer a plain-language question about your hashes: the model writes a filter, the module runs it when you ask it to, and the model reads the result. It works two ways. With [valkey-search](https://github.com/valkey-io/valkey-search) loaded it queries an index (fast, with a real secondary index). Without it, it scans the keys under a prefix and applies the filter itself (bounded, no extra module).
 
 ```
-FRACTAL.AGENT.DATA_ANALYST index question [MAX_ATTEMPTS n] [LIMIT n] [CONTEXT json] [MODE AUTO|SEARCH|SCAN] [PREFIX p]
+FRACTAL.AGENT.DATA_ANALYST index question [AUTO_EXECUTE yes|no] [MAX_ATTEMPTS n] [LIMIT n] [CONTEXT json]
+                           [MODE AUTO|SEARCH|SCAN] [PREFIX p]
 ```
 
 **Inputs.**
 
 - `index`: the name of a valkey-search index (letters, digits and `_ : . -`, up to 128 bytes). In scan mode it is the key prefix to scan, unless `PREFIX` is given
 - `question`: the question, 1 to 4096 bytes
+- `AUTO_EXECUTE`: `yes` runs the generated query and has the model analyse the rows. The default, `no`, returns the query without running it; see [Running the generated query](#running-the-generated-query)
 - `MAX_ATTEMPTS`: how many times a rejected query is fed back to the model to correct, 1 to 5 (default 2)
 - `LIMIT`: the most rows returned, 1 to 100 (default 20); `total` still reports how many matched
 - `CONTEXT`: optional JSON of extra facts for the model
@@ -299,13 +301,31 @@ FRACTAL.AGENT.DATA_ANALYST index question [MAX_ATTEMPTS n] [LIMIT n] [CONTEXT js
 - `result_json`: `{"total": n, "rows": [{"key": ..., "fields": {...}}]}`. Binary fields such as vectors are reported as `"<binary N bytes>"`, not printed. In scan mode it also carries `scanned` (hashes examined) and `complete` (`false` when the key budget stopped the scan before the end)
 - `analysis`: the model's reading of the result, or `null` with `reasoning_step_failed` set if the reasoner could not be reached (the rows are still returned)
 
+Without `AUTO_EXECUTE yes`, `result_json` and `analysis` are `null`.
+
 ```
-> FRACTAL.AGENT.DATA_ANALYST people "who is older than thirty?" LIMIT 2
+> FRACTAL.AGENT.DATA_ANALYST people "who is older than thirty?"
+{"analysis":null,"generated_query":"@age:[(30 +inf]","engine":"valkey-search","result_json":null}
+
+> FRACTAL.AGENT.DATA_ANALYST people "who is older than thirty?" AUTO_EXECUTE yes LIMIT 2
 {"analysis":"...","generated_query":"@age:[(30 +inf]","engine":"valkey-search","result_json":{"total":3,"rows":[{"key":"d:1","fields":{"__v_score":"1","name":"bob","age":"31","v":"<binary 8 bytes>"}},...]}}
 
-> FRACTAL.AGENT.DATA_ANALYST d: "who is older than thirty?" MODE SCAN
+> FRACTAL.AGENT.DATA_ANALYST d: "who is older than thirty?" MODE SCAN AUTO_EXECUTE yes
 {"analysis":"...","generated_query":"{\"field\":\"age\",\"op\":\">\",\"value\":30}","engine":"scan","result_json":{"total":3,"rows":[...],"scanned":4,"complete":true}}
 ```
+
+#### Running the generated query
+
+The query is run only when the caller passes `AUTO_EXECUTE yes`. The operator decides whether such a request is accepted, with the module load argument `auto-execute`:
+
+| `auto-execute` | A call with `AUTO_EXECUTE yes` |
+| --- | --- |
+| `on` (default) | The query is checked, then run, and the model analyses the rows. |
+| `off` | Refused before anything is read or sent to the model: `execution is disabled`. |
+
+A call without `AUTO_EXECUTE yes` behaves the same under both: the model writes the query, the module checks it and returns it. The model is still called to write it, and in scan mode a few hashes under the prefix are read (as you) and shown to the model so it can learn the field names. A search-mode query that is not run has passed the module's checks (which also require it to be `*` or to name a field with `@`), but valkey-search has not parsed it.
+
+The SQL editions also accept `strict`, which stops generated SQL from calling the model. A Valkey filter cannot call the model or change data, so there is nothing further to restrict.
 
 **The scan filter.** In scan mode the model writes one small JSON filter, and the module evaluates it:
 
@@ -319,7 +339,7 @@ Numbers compare as numbers, and a field that is not a number never matches `<`, 
 **Notes.**
 
 - **The model never chooses a command.** It supplies only a filter. The module builds every command itself: in search mode always `FT.SEARCH <index> <expression> ... LIMIT 0 <n> DIALECT 2` (the expression is passed as one argument; one that is empty, longer than 512 bytes, contains a control or non-ASCII character, or contains `=>` is refused and fed back); in scan mode only `SCAN`, with `MATCH`, `COUNT` and `TYPE hash`, then `HGETALL` on each key. If no attempt is accepted, the command returns an error.
-- **It runs as you.** Every command is executed with the calling user's own ACL, so the agent adds no privilege. Search mode needs `+ft.info` and `+ft.search` (and valkey-search additionally requires the `@search` category). Scan mode needs `+scan` and `+hgetall`; a key the caller cannot read is invisible: it is not returned and not counted, and a caller who can read nothing under the prefix gets "no hashes were found". Neither mode works around a refusal.
+- **It runs as you.** Every command is executed with the calling user's own ACL, so the agent adds no privilege. Search mode needs `+ft.info`, and `+ft.search` to run the query (valkey-search additionally requires the `@search` category). Scan mode needs `+scan` and `+hgetall`; a key the caller cannot read is invisible: it is not returned and not counted, and a caller who can read nothing under the prefix gets "no hashes were found". Neither mode works around a refusal.
 - **Scan mode is bounded.** The scan examines at most 10,000 hashes per question, in steps of 100 keys so the server is never held for long; `complete: false` says the budget stopped it. A prefix that matches more than that needs valkey-search (a real secondary index) or a narrower prefix. Scan mode reads only hashes, and shows a handful of them to the model to learn the field names.
 - **Search mode needs a vector field.** valkey-search requires every query to include a nearest-neighbour clause, so the index must have a vector field; the module adds the clause for you with a neutral vector, and the filter is what selects rows.
 - **Where it will not run.** Inside `MULTI`, a script or a function (there is no calling client to take the user from), or without a configured `fractalsqld` daemon.

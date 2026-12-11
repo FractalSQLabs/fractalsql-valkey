@@ -51,6 +51,10 @@ free_port() { "$PY" -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));
 need_module() {
   [ -n "${MODULE_BUILT:-}" ] && return 0
   MODULE="$ROOT/fractalsql.so"
+  # A module left behind by a sanitizer run is instrumented, and the server that loads it
+  # is not: it refuses it and the run fails before it starts. The objects go with it, so
+  # the module built here is plain whatever an earlier run left in the tree.
+  rm -f "$MODULE" "$ROOT"/src/*.o
   if ! nice make >"$W/make.log" 2>&1; then
     # e.g. the vendored-artifact checksum check in include/ failed: use the module that is already built, and say so
     if [ -f "$MODULE" ]; then echo "  NOTE: make failed ($(grep -m1 'ERROR' "$W/make.log" | cut -c1-110)); using the existing $MODULE"

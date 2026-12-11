@@ -399,7 +399,7 @@ session but are not annotated destructive; the `Flags` column says which is whic
 | `fractal_agent_outlier_intercept` | Intercept a proposed state that is too close to a known-bad one. | **destructive**, model |
 | `fractal_agent_recall_hybrid` | Pure retrieval, no model: the K nearest memories to a query, optionally restricted to a cohort. | **destructive** |
 | `fractal_agent_recommend_diverse` | Pure retrieval, no model: K recommendations that are relevant and mutually diverse. | **destructive** |
-| `fractal_agent_data_analyst` | Natural-language question over a valkey-search index: the model writes a query, the module validates and runs it under YOUR ACL, and the model analyses the rows. | **destructive**, model |
+| `fractal_agent_data_analyst` | Natural-language question over your hashes: the model writes a query and the module validates it. With `auto_execute` it runs under YOUR ACL and the model analyses the rows (needs `FSQL_MCP_ALLOW_AUTO_EXECUTE`; a module loaded with `auto-execute off` refuses); without it the query is returned. | **destructive**, model |
 | `fractal_agent_patient_deterioration_triage` | Cohort search plus the drift from baseline to current, then a written triage. | **destructive**, model |
 | `fractal_agent_feedback_audit` | Self-contained diversify health check: warm a session with the first rows of a corpus, search, and report the diversity quotient. | **destructive** |
 | `fractal_agent_schedule_workload` | Place a workload on the nearest node by capability vector, with a written justification and confidence. | **destructive**, model |
@@ -634,7 +634,7 @@ the `fractalsql://config` resource.
 tool's destructive, read-only or idempotent hint stops the server (exit 3) until the lock is regenerated on purpose.
 
 **Cancellation.** `$/cancel` stops the *wait*: the server drops its connection to Valkey (`CLIENT KILL ID`), the call returns cancelled, and the next call reconnects. The work a module
-command already started on Valkey's side cannot be interrupted and finishes; its reply is discarded.
+command already started on Valkey's side cannot be interrupted and finishes; its reply is discarded. A cancel reaches only the call the cancelling client made: the in-flight calls are keyed by the client and the request id together, so two clients using the same request id do not interfere with each other.
 
 **Platforms.** Linux and macOS, like the module. On macOS the server uses Homebrew's OpenSSL (`brew install openssl@3`); the module itself does not.
 

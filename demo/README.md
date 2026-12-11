@@ -51,6 +51,10 @@ configured.
 | `response-modes` | What `FRACTAL.REASON` hands back in `text`, `code` and `json` mode, and that embeddings do not depend on it. Needs a daemon. |
 | `enterprise-qtl-audit` | The tamper-evident ledger: append decisions, flush, verify the chain. Needs the enterprise library behind the daemon; reports "skipped" on a Community install. |
 
+`demo-agents` runs the filter that `FRACTAL.AGENT.DATA_ANALYST` writes by passing `AUTO_EXECUTE yes`; without it the
+agent returns the filter for you to inspect, and a module loaded with `auto-execute off` refuses the request. See
+[Running the generated query](../docs/api-agency.md#running-the-generated-query).
+
 ```bash
 python3 demo/demo.py --port 6379
 ```

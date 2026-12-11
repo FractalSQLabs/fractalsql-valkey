@@ -82,6 +82,10 @@ typedef struct {
     int    bad;
 } fv_sb;
 
+/* Applies the host's work limits to the engine, from the environment, once, when the module
+ * loads. Every client of the server shares the result. */
+void fv_apply_work_limits(void);
+
 void fv_sb_init(fv_sb *b);
 void fv_sb_free(fv_sb *b);
 void fv_sb_append(fv_sb *b, const char *z);
@@ -249,7 +253,10 @@ int fv_daemon_multimodal(int pareto, const double *mu, const double *cov, size_t
  * entry_type "agent_<name>", payload the same JSON document the agent returned. Never fails the caller: with no
  * daemon, a Community daemon (enterprise tier not loaded), an oversized document or any error it does nothing,
  * and after a refusal it stays quiet for 30 seconds so a Community deployment pays no per-call round trip. */
-void fv_daemon_audit(const char *entry_type, const char *payload_json, size_t payload_len);
+int fv_daemon_audit(const char *entry_type, const char *payload_json, size_t payload_len);
+/* Holds a record to be written to the daemon's ledger, and writes it as soon as the
+ * daemon can be reached. Used for the work limits the module was loaded with. */
+void fv_daemon_audit_limits(const char *payload_json, size_t payload_len);
 
 /* One embedding call from a worker thread (the text-driven agents' first step).
  * Returns 0 with a malloc'd double array (*n finite values) or -1 with err. */
@@ -259,7 +266,7 @@ int fv_daemon_embed(const char *text, double **vec, size_t *n, char *err, size_t
  * after a successful retrieval returns the retrieval plus "reasoning_step_failed"
  * instead of an error. Off by default. */
 /* agent_use_index: 0 no, 1 yes, 2 auto (an index only when it is ready -- nothing appended since the build -- and the key has at least min_rows rows) */
-void fv_agents_configure(int partial_reasoning_fail, int agent_use_index, int index_min_rows);
+void fv_agents_configure(int partial_reasoning_fail, int agent_use_index, int index_min_rows, int auto_execute);
 
 /* Reads a series from the string key `keyname` (packed little-endian float32)
  * into a malloc'd double array. Main thread only: it opens the key. */

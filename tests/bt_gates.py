@@ -2205,6 +2205,7 @@ def gate_19(r):
     """FRACTAL.AGENT.DATA_ANALYST against a real valkey-search index, with a mock model."""
     c = r.c
     A = "FRACTAL.AGENT.DATA_ANALYST"
+    X = ("AUTO_EXECUTE", "yes")                                          # run the generated query
     vec = pack([0.0, 0.0])
     r.check("FT.CREATE builds the index", c.call("FT.CREATE", "people", "ON", "HASH", "PREFIX", "1", "d:", "SCHEMA",
             "age", "NUMERIC", "name", "TAG", "v", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "2", "DISTANCE_METRIC", "L2") == "OK")
@@ -2218,7 +2219,14 @@ def gate_19(r):
         time.sleep(0.1)
     base = c.call("DBSIZE")
 
-    out = c.call(A, "people", "who is older than thirty?")
+    # without AUTO_EXECUTE yes the query is generated and returned, not run
+    for extra in ((), ("AUTO_EXECUTE", "no")):
+        d = jload(c.call(A, "people", "who is older than thirty?", *extra))
+        r.check("%s returns the query without running it" % (" ".join(extra) or "the default"), d.get("generated_query") == "@age:[(30 +inf]"
+                and d.get("result_json", 0) is None and d.get("analysis", 0) is None and d.get("engine") == "valkey-search"
+                and "reasoning_step_failed" not in d, str(d)[:300])
+
+    out = c.call(A, "people", "who is older than thirty?", *X)
     if r.check("the agent answers", isinstance(out, (str, bytes)), str(out)[:200]):
         d = jload(out)
         r.check("the generated query is the model's expression", d.get("generated_query") == "@age:[(30 +inf]", str(d)[:200])
@@ -2229,27 +2237,28 @@ def gate_19(r):
         r.check("there is an analysis", bool(d.get("analysis")), str(d)[:200])
         r.check("the engine is reported as valkey-search", d.get("engine") == "valkey-search", str(d)[:200])
     # the same question by scan mode, over the same hashes, finds the same rows (the two engines agree)
-    ds = jload(c.call(A, "d:", "who is older than thirty?", "MODE", "SCAN"))
+    ds = jload(c.call(A, "d:", "who is older than thirty?", "MODE", "SCAN", *X))
     r.check("scan mode over the same hashes agrees with valkey-search", ds.get("engine") == "scan" and
             sorted(x["key"] for x in ds["result_json"]["rows"]) == ["d:1", "d:2", "d:3"] and ds["result_json"]["total"] == 3, str(ds)[:300])
     r.check("naming a PREFIX selects scan mode even with valkey-search loaded", jload(c.call(A, "people", "who is older than thirty?", "PREFIX", "d:")).get("engine") == "scan")
-    d = jload(c.call(A, "people", "who is older than thirty?", "LIMIT", "2"))
+    d = jload(c.call(A, "people", "who is older than thirty?", "LIMIT", "2", *X))
     r.check("LIMIT caps the rows but reports the total", len(d["result_json"]["rows"]) == 2 and d["result_json"]["total"] == 3, str(d)[:200])
 
     # a bad first answer is fed back and corrected; one attempt is not enough
-    d = c.call(A, "people", "FRACTALSQL_BT_VKQ_RETRY who is older?", "MAX_ATTEMPTS", "2")
+    d = c.call(A, "people", "FRACTALSQL_BT_VKQ_RETRY who is older?", "MAX_ATTEMPTS", "2", *X)
     r.check("a refused expression is retried with the reason", isinstance(d, (str, bytes)) and jload(d).get("generated_query") == "@age:[(30 +inf]", str(d)[:200])
-    r.check("one attempt is not enough for it", r.is_err(c.call(A, "people", "FRACTALSQL_BT_VKQ_RETRY who is older?", "MAX_ATTEMPTS", "1"), "no query that valkey-search accepts"))
+    r.check("one attempt is not enough for it", r.is_err(c.call(A, "people", "FRACTALSQL_BT_VKQ_RETRY who is older?", "MAX_ATTEMPTS", "1", *X), "no query that valkey-search accepts"))
 
     # hostile or malformed model output never becomes a command
     for marker, needle in [("NEWLINE", "control or non-ASCII"), ("LONG", "longer than 512"), ("BINARY", "control or non-ASCII"),
                            ("BADSYNTAX", "no query that valkey-search accepts")]:
-        e = c.call(A, "people", "FRACTALSQL_BT_VKQ_%s q" % marker, "MAX_ATTEMPTS", "2")
+        e = c.call(A, "people", "FRACTALSQL_BT_VKQ_%s q" % marker, "MAX_ATTEMPTS", "2", *X)
         r.check("hostile reply %s is refused" % marker, r.is_err(e, needle), str(e)[:200])
-    e = c.call(A, "people", "FRACTALSQL_BT_VKQ_STACK q", "MAX_ATTEMPTS", "1")
+    e = c.call(A, "people", "FRACTALSQL_BT_VKQ_STACK q", "MAX_ATTEMPTS", "1", *X)
     r.check("a stacked-command reply stays one search argument and cannot run a second command", c.call("DBSIZE") == base and (r.is_err(e) or isinstance(e, str)), str(e)[:200])
     r.check("no data was lost to any of them", c.call("DBSIZE") == base)
-    r.check("a reply with no query block is an error", r.is_err(c.call(A, "people", "FRACTALSQL_BT_VKQ_PROSE q", "MAX_ATTEMPTS", "1")))
+    r.check("a reply with no query block is an error", r.is_err(c.call(A, "people", "FRACTALSQL_BT_VKQ_PROSE q", "MAX_ATTEMPTS", "1", *X)))
+    r.check("and is refused when the query would not be run", r.is_err(c.call(A, "people", "FRACTALSQL_BT_VKQ_PROSE q", "MAX_ATTEMPTS", "1"), "must be * or name a field"))
 
     # argument checks
     r.check("an unknown index is a clear error", r.is_err(c.call(A, "nosuch", "q"), "cannot read the index"))
@@ -2272,11 +2281,11 @@ def gate_19(r):
     c.call("ACL", "SETUSER", "nofind", "on", ">pw", "~*", "-@all", "+fractal.agent.data_analyst", "+@search", "-ft.search")
     c.call("ACL", "SETUSER", "finder", "on", ">pw", "~*", "-@all", "+fractal.agent.data_analyst", "+@search")
     c2 = Client(r.host, r.port); c2.call("AUTH", "nofind", "pw")
-    e = c2.call(A, "people", "who is older than thirty?")
+    e = c2.call(A, "people", "who is older than thirty?", *X)
     r.check("a caller without FT.SEARCH is refused", r.is_err(e, "no permissions"), str(e)[:200])
     c2.close()
     c3 = Client(r.host, r.port); c3.call("AUTH", "finder", "pw")
-    e = c3.call(A, "people", "who is older than thirty?")
+    e = c3.call(A, "people", "who is older than thirty?", *X)
     r.check("a caller with FT.SEARCH is served", isinstance(e, (str, bytes)) and jload(e)["result_json"]["total"] == 3, str(e)[:200])
     c3.close()
     c.call("ACL", "SETUSER", "noinfo", "on", ">pw", "~*", "-@all", "+fractal.agent.data_analyst", "+@search", "-ft.info")
@@ -2291,6 +2300,24 @@ def gate_19(r):
 def gate_41(r):
     c = r.c
     A = "FRACTAL.AGENT.DATA_ANALYST"
+    X = ("AUTO_EXECUTE", "yes")                                          # run the generated query
+    if os.environ.get("FSQL_PHASE") == "execution_off":
+        c.call("HSET", "d:0", "age", 25, "name", "ann", "city", "london")
+        def model_calls():
+            with open(os.environ["FSQL_MOCK_LOG"], "rb") as f:
+                return f.read().count(b"POST ")
+        before = model_calls()
+        for yes in ("yes", "1"):
+            e = c.call(A, "d:", "who is older than thirty?", "MODE", "SCAN", "AUTO_EXECUTE", yes)
+            r.check("auto-execute off refuses AUTO_EXECUTE %s" % yes, r.is_err(e, "execution is disabled"), str(e)[:200])
+        r.check("the refusal comes before any model call", model_calls() == before, "%d model calls" % (model_calls() - before))
+        for extra in ((), ("AUTO_EXECUTE", "no")):
+            d = jload(c.call(A, "d:", "who is older than thirty?", "MODE", "SCAN", *extra))
+            r.check("auto-execute off still generates the query (%s)" % (" ".join(extra) or "the default"),
+                    bool(d.get("generated_query")) and d.get("result_json", 0) is None and d.get("analysis", 0) is None, str(d)[:300])
+        r.check("generating the query did call the model", model_calls() > before)
+        r.check("the server survived", r.alive())
+        return
     vec = pack([0.0, 0.0])
     people = [(25, "ann", "london"), (31, "bob", "paris"), (47, "cy", "london"), (52, "di", "berlin")]
     for i, (age, name, city) in enumerate(people):
@@ -2300,11 +2327,25 @@ def gate_41(r):
     base = c.call("DBSIZE")
 
     def ask(*a):
-        out = c.call(A, *a)
+        out = c.call(A, *a, *X)
         return jload(out) if isinstance(out, (str, bytes)) else out
 
     def rows(d):
         return sorted(x["key"] for x in d["result_json"]["rows"])
+
+    # without AUTO_EXECUTE yes the filter is generated and returned, not run
+    for extra in ((), ("AUTO_EXECUTE", "no"), ("AUTO_EXECUTE", "0")):
+        out = c.call(A, "d:", "who is older than thirty?", "MODE", "SCAN", *extra)
+        d = jload(out) if isinstance(out, (str, bytes)) else {}
+        r.check("%s returns the filter without running it" % (" ".join(extra) or "the default"),
+                d.get("engine") == "scan" and json.loads(d.get("generated_query") or "null") == {"field": "age", "op": ">", "value": 30}
+                and d.get("result_json", 0) is None and d.get("analysis", 0) is None and "reasoning_step_failed" not in d, str(out)[:300])
+    d = jload(c.call(A, "d:", "who is older than thirty?", "MODE", "SCAN", "AUTO_EXECUTE", "1"))
+    r.check("AUTO_EXECUTE 1 runs it", d["result_json"]["total"] == 3, str(d)[:200])
+    r.check("a bad AUTO_EXECUTE value is refused", r.is_err(c.call(A, "d:", "q", "AUTO_EXECUTE", "maybe"), "AUTO_EXECUTE must be yes or no"))
+    r.check("AUTO_EXECUTE without a value is refused", r.is_err(c.call(A, "d:", "q", "AUTO_EXECUTE")))
+    out = c.call(A, "d:", "FRACTALSQL_BT_VKS_BADJSON q", "MODE", "SCAN", "MAX_ATTEMPTS", "1")
+    r.check("a rejected filter is refused when it would not be run, too", r.is_err(out, "filter was rejected"), str(out)[:200])
 
     # the basic answer, and what it reports
     d = ask("d:", "who is older than thirty?", "MODE", "SCAN")
@@ -2340,13 +2381,13 @@ def gate_41(r):
     # a bad first answer is fed back and corrected
     d = ask("d:", "FRACTALSQL_BT_VKS_RETRY who is older?", "MODE", "SCAN", "MAX_ATTEMPTS", "2")
     r.check("a refused filter is retried with the reason", isinstance(d, dict) and rows(d) == ["d:1", "d:2", "d:3"], str(d)[:300])
-    r.check("one attempt is not enough for it", r.is_err(c.call(A, "d:", "FRACTALSQL_BT_VKS_RETRY who is older?", "MODE", "SCAN", "MAX_ATTEMPTS", "1"), "no filter that can be used"))
+    r.check("one attempt is not enough for it", r.is_err(c.call(A, "d:", "FRACTALSQL_BT_VKS_RETRY who is older?", "MODE", "SCAN", "MAX_ATTEMPTS", "1", *X), "no filter that can be used"))
 
     # hostile or malformed model output never becomes a command or a wrong answer
     for marker, needle in [("BADJSON", "filter was rejected"), ("UNKNOWNOP", "an op must be"), ("UNKNOWNFIELD", "there is no field 'nosuch'"),
                            ("UNKNOWNKEY", "unknown key"), ("NUMOP", "need a number"), ("DEEP", "nested too deeply"), ("LONG", "longer than 2048"),
                            ("STACK", "text after the filter"), ("PROSE", "filter was rejected")]:
-        e = c.call(A, "d:", "FRACTALSQL_BT_VKS_%s q" % marker, "MODE", "SCAN", "MAX_ATTEMPTS", "1")
+        e = c.call(A, "d:", "FRACTALSQL_BT_VKS_%s q" % marker, "MODE", "SCAN", "MAX_ATTEMPTS", "1", *X)
         r.check("hostile reply %s is refused" % marker, r.is_err(e, needle), str(e)[:240])
     r.check("no data was lost or added by any of them", c.call("DBSIZE") == base)
     r.check("the unknown-field refusal tells the model which fields exist", r.is_err(c.call(A, "d:", "FRACTALSQL_BT_VKS_UNKNOWNFIELD q", "MODE", "SCAN", "MAX_ATTEMPTS", "1"), "the fields are"))
@@ -2369,7 +2410,7 @@ def gate_41(r):
     def as_user(name, *a):
         cu = Client(r.host, r.port); cu.call("AUTH", name, "pw")
         try:
-            out = cu.call(A, *a)
+            out = cu.call(A, *a, *X)
             return jload(out) if isinstance(out, (str, bytes)) else out
         finally:
             cu.close()
@@ -3131,10 +3172,40 @@ def gate_40(r):
     r.check("the server survived", r.alive())
 
 
+def gate_47(r):
+    # The host's work limits. The engine holds them process-wide and reads them once, at
+    # start-up, so the daemon carries the limit and every client of it shares it.
+    c = r.c
+    phase = os.environ.get("FSQL_PHASE", "up")
+    q4 = pack([0.6, 0.8, 0, 0])
+    c.call("SET", "bt:d", pack([0.6, 0.8, 0, 0, 0.1, 0.2, 0.3, 0.4]))
+    res = c.call("FRACTAL.SEARCH", "bt:d", q4, "1")
+    if phase == "limits":
+        r.check("a lowered work limit refuses the search", r.is_err(res, "too large"), str(res)[:120])
+    else:
+        ok = isinstance(res, bytes) and "top_k" in json.loads(res)
+        r.check("the default limit allows the search", ok, str(res)[:120])
+    r.check("the server survived", r.alive())
+    return
+
+
+def gate_48(r):
+    # The work limits in force are recorded in the daemon's audit chain. The module reads the limits when it
+    # loads and holds the record until a call reaches the daemon; an agent call is audited, and that audit
+    # flushes the configuration record.
+    c = r.c
+    vec = pack([0.0, 0.0])
+    c.call("HSET", "d:0", "age", 25, "name", "ann", "city", "london", "v", vec)
+    out = c.call("FRACTAL.AGENT.DATA_ANALYST", "d:", "who is older than thirty?", "MODE", "SCAN", "AUTO_EXECUTE", "no")
+    r.check("the agent answered", isinstance(out, (str, bytes)), str(out)[:200])
+    r.check("the server survived", r.alive())
+    return
+
+
 GATES = {"02": gate_02, "03": gate_03, "04": gate_04, "05": gate_05,
          "06": gate_06, "07": gate_07, "08": gate_08, "09": gate_09, "10": gate_10,
          "11": gate_11, "12": gate_12, "13": gate_13, "15": gate_15, "16": gate_16, "18": gate_18, "19": gate_19, "20": gate_20, "41": gate_41, "33": gate_33, "34": gate_34,
-         "38": gate_38, "39": gate_39, "40": gate_40}
+         "38": gate_38, "39": gate_39, "40": gate_40, "47": gate_47, "48": gate_48}
 
 
 def main():

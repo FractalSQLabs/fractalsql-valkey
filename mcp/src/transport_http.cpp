@@ -1735,6 +1735,13 @@ namespace fsqlmcp
 #ifdef SIGHUP
         std::signal( SIGHUP, onSighup );
 #endif
+#ifndef _WIN32
+        // A write to a peer that has already gone raises SIGPIPE, whose default action ends the
+        // process without a word: one client that hangs up early would take every other connection
+        // down with it. The write error is handled where it happens, the send fails and that
+        // connection is closed.
+        std::signal( SIGPIPE, SIG_IGN );
+#endif
         std::signal( SIGTERM, onHttpTermSignal );
         std::signal( SIGINT,  onHttpTermSignal );
 

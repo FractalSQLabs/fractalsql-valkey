@@ -15,6 +15,16 @@ namespace fsqlmcp
     };
     static const char* const kDefaultProtocolVersion = "2025-06-18";
 
+    // The in-flight and cancelled registries are keyed by the flight key: the
+    // client key and the request id together. The request id is the client's
+    // own text and may hold any character, so the client key's length is
+    // written first: the two parts are then recovered exactly, and no two
+    // (client, request) pairs can name the same key.
+    static std::string flightKey( const std::string& clientKey, const std::string& requestId )
+    {
+        return std::to_string( clientKey.size() ) + ":" + clientKey + requestId;
+    }
+
     // The tools that take the model's auto_execute flag. The flag is
     // controlled by the same actor the control protects against, so the
     // operator's switch (FSQL_MCP_ALLOW_AUTO_EXECUTE) decides, not the model.
@@ -104,7 +114,7 @@ namespace fsqlmcp
         if( method == "notifications/cancelled" || method == "$/cancel" )
         {
             if( req.contains( "params" ) && req[ "params" ].contains( "requestId" ) )
-                cancel( req[ "params" ][ "requestId" ].dump() );
+                cancel( clientKey, req[ "params" ][ "requestId" ].dump() );
             return std::nullopt;             // never reply to a notification
         }
         if( isNotification )
@@ -306,7 +316,12 @@ namespace fsqlmcp
                 "generated statement is never executed without an operator turning that switch on "
                 "(FSQL_MCP_ALLOW_AUTO_EXECUTE=true). Generate the statement and run it yourself instead." );
 
-        { std::lock_guard<std::mutex> lk( inflightMu_ ); inflightIds_.insert( requestId ); }
+        // The registry is keyed by the flight key -- the client key and the request id
+        // together -- because request ids are the client's own and two clients
+        // may well use the same one: a cancel must reach only the call the
+        // cancelling client made.
+        const std::string flight = flightKey( clientKey, requestId );
+        { std::lock_guard<std::mutex> lk( inflightMu_ ); inflightIds_.insert( flight ); }
         ++active_;
         struct ActiveGuard { std::atomic<std::size_t>& a; ~ActiveGuard() { --a; } } activeGuard{ active_ };
 
@@ -324,7 +339,7 @@ namespace fsqlmcp
             // call) and made a later cancel() believe the request was
             // still running, so it fired a KILL QUERY at a session that
             // had already gone.
-            { std::lock_guard<std::mutex> lk( inflightMu_ ); inflightIds_.erase( requestId ); }
+            { std::lock_guard<std::mutex> lk( inflightMu_ ); inflightIds_.erase( flight ); }
             // The refusal is rethrown after this block, never from inside one:
             // a throw from a catch block can miscompile under some clang builds.
             acquireFailure = std::current_exception();
@@ -335,7 +350,7 @@ namespace fsqlmcp
         CallCtx ctx; ctx.clientKey = clientKey;
         ctx.era = ( opts.era == ProtocolEra::Modern ) ? "modern" : "legacy";
         ctx.contextKey = opts.contextKey;
-        { std::lock_guard<std::mutex> lk( inflightMu_ ); ctx.cancelled = cancelledIds_.count( requestId ) != 0; }
+        { std::lock_guard<std::mutex> lk( inflightMu_ ); ctx.cancelled = cancelledIds_.count( flight ) != 0; }
 
         Json result;
         bool isError = false;
@@ -352,7 +367,7 @@ namespace fsqlmcp
         }
 
         bool cancelledAfter;
-        { std::lock_guard<std::mutex> lk( inflightMu_ ); cancelledAfter = cancelledIds_.count( requestId ) != 0; inflightIds_.erase( requestId ); cancelledIds_.erase( requestId ); }
+        { std::lock_guard<std::mutex> lk( inflightMu_ ); cancelledAfter = cancelledIds_.count( flight ) != 0; inflightIds_.erase( flight ); cancelledIds_.erase( flight ); }
         if( cancelledAfter )
             throw ToolError( ErrorClass::Cancelled, "call was cancelled; result discarded" );   // never deliver a late result
         (void)token;    // released by Token's destructor on scope exit
@@ -388,16 +403,20 @@ namespace fsqlmcp
         return Prompts::get( name.get<std::string>(), args.is_object() ? args : Json::object() );
     }
 
-    void JsonRpcServer::cancel( const std::string& requestId )
+    void JsonRpcServer::cancel( const std::string& clientKey, const std::string& requestId )
     {
         bool inFlight = false;
         {
             std::lock_guard<std::mutex> lk( inflightMu_ );
-            inFlight = inflightIds_.count( requestId ) != 0;
+            // The flight key, not the request id alone: a cancel reaches only
+            // the call this client made, never another client's call that
+            // happens to be using the same request id.
+            const std::string flight = flightKey( clientKey, requestId );
+            inFlight = inflightIds_.count( flight ) != 0;
             // An id in flight is always remembered; one that is not (a cancel racing a finished call, or never issued) only
             // while the set is small: the completion path is the one place an entry is erased, so an unbounded set would
             // grow for the life of the process.
-            if( inFlight || cancelledIds_.size() < 1024 ) cancelledIds_.insert( requestId );
+            if( inFlight || cancelledIds_.size() < 1024 ) cancelledIds_.insert( flight );
         }
         // Race-safe by construction: a cancel racing an already-finished call
         // still records the id (the post-handler check in handleToolsCall

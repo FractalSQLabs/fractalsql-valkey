@@ -241,7 +241,7 @@ def main():
     check("fractalsql://agents is a catalog of the sixteen recipes", len(json.loads(txt)["recipes"]) == 16)
     cfg = json.loads(s.call("resources/read", {"uri": "fractalsql://config"})["result"]["contents"][0]["text"])
     check("fractalsql://config reports the module version and that no daemon is attached",
-          cfg.get("module_version") == "2.0.3" and cfg.get("daemon_attached") is False and "password" not in json.dumps(cfg).lower(), cfg)
+          cfg.get("module_version") == "2.0.4" and cfg.get("daemon_attached") is False and "password" not in json.dumps(cfg).lower(), cfg)
     kinfo = json.loads(s.call("resources/read", {"uri": "fractalsql://key/mcpt%3Acorpus"})["result"]["contents"][0]["text"])
     check("fractalsql://key/{key} describes a corpus (160 float32 values)", kinfo.get("float32_values") == 160, kinfo)
     check("an unknown resource is an error", "error" in s.call("resources/read", {"uri": "fractalsql://nope"}))
@@ -268,7 +268,7 @@ def main():
     check("$/cancel: the cancelled call's real result is never delivered (it ends cancelled, or it had already finished)",
           not delivered_real or got is not None)
     e, sc = tool(s, "fractal_version", {})
-    check("a call after a cancel works (the connection came back)", not e and sc.get("module_version") == "2.0.3", sc)
+    check("a call after a cancel works (the connection came back)", not e and sc.get("module_version") == "2.0.4", sc)
 
     rc = s.close()
     check("the stdio server exits cleanly (rc 0) when its input ends", rc == 0, rc)
@@ -284,6 +284,25 @@ def main():
     check("FSQL_MCP_KEY_PREFIX: a delete outside it is refused", e and klass(sc) == "schema", sc)
     tool(s2, "fractal_delete_key", {"key": "mcpt:inside"})
     s2.close()
+
+    # Optional arguments left out must not break the command: the adapter supplies what the command requires.
+    s5 = rb._Session(exe, cwd, {})
+    rb._init(s5)
+    series = [float(i % 8) for i in range(128)]
+    pf = {"mu": [0.1, 0.2], "cov": [[0.04, 0.0], [0.0, 0.09]], "k": 1}
+    for name, args in (("fractal_dimension_drift", {"series": series}),
+                       ("fractal_change_point_detect", {"series": series, "window": 8}),
+                       ("fractal_chunk_text", {"text": "one two three four five", "chunk_size": 10}),
+                       ("fractal_spectrogram_entropy", {"series": series}),
+                       ("fractal_state_fingerprint", {"vector": [0.1, 0.2, 0.3]}),
+                       ("fractal_optimize_portfolio", dict(pf, use_obl=False)),
+                       ("fractal_optimize_portfolio_multimodal", pf),
+                       ("fractal_optimize_portfolio_multimodal_pareto", pf)):
+        e, sc = tool(s5, name, args)
+        text = json.dumps(sc)
+        check("omitted optionals: %s(%s) reaches the command" % (name, ", ".join(args)),
+              not (e and ("wrong number of arguments" in text or "is required when a later" in text)), sc)
+    s5.close()
 
     s3 = rb._Session(exe, cwd, {"FSQL_MCP_READ_ONLY": "true"})
     rb._init(s3)

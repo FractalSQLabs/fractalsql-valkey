@@ -36,6 +36,26 @@
  * interrupted. The same bound the other engines apply. */
 #define FINGERPRINT_MAX_WORK 268435456ULL
 
+/* Most work one k-subset optimisation may cost (items x k, about 3 us a
+ * unit, so 2^24 is roughly a minute). The same bound the other engines
+ * apply. */
+#define SUBSET_MAX_WORK 16777216ULL
+
+/* The work limit in force for a bound. The engine holds the limit
+ * process-wide and a host may raise it, so the bound is read from the engine
+ * rather than kept here: the check this module makes before the work and the
+ * check the engine makes then agree. The default stands if the engine cannot
+ * say which limit is in force. */
+static unsigned long long
+fv_limit_in_force(fsql_limit_t which, unsigned long long dflt)
+{
+    uint64_t v = 0;
+    if (fsql_limit_get(which, &v, NULL, NULL) != FSQL_OK) {
+        return dflt;
+    }
+    return (unsigned long long)v;
+}
+
 enum {
     OP_DFA, OP_DRIFT, OP_BOX, OP_CHANGE, OP_PERIOD, OP_SPECT, OP_FPRINT,
     OP_CYCLE, OP_TDA, OP_PORTFOLIO, OP_VASC, OP_CORT, OP_NERVE, OP_COMPLEX, OP_SUBSET
@@ -384,8 +404,12 @@ Fprint_Cmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
     /* Most random draws one fingerprint may cost: about 4 ns each, so 2^28 is
      * roughly a second, and the loop cannot be interrupted. The same bound
      * the other engines apply. */
-    if (j->na > 0 && (size_t) j->i1 > (size_t) FINGERPRINT_MAX_WORK / j->na)
-        return acmd_fail(ctx, j, "bits x vector length must not exceed 268435456");
+    const unsigned long long fingerprint_limit =
+        fv_limit_in_force(FSQL_LIMIT_FINGERPRINT_WORK, FINGERPRINT_MAX_WORK);
+    if (j->na > 0 && (unsigned long long) j->i1 > fingerprint_limit / (unsigned long long) j->na) {
+        snprintf(err, sizeof err, "bits x vector length must not exceed %llu", fingerprint_limit);
+        return acmd_fail(ctx, j, err);
+    }
     return acmd_go(ctx, j);
 }
 
@@ -462,8 +486,12 @@ Subset_Cmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
     if (j->nb != j->na) return acmd_fail(ctx, j, "upper_bounds length must match item_values");
     LL(i1, 3, "k", 1, 100000);
     if ((size_t) j->i1 > j->na) return acmd_fail(ctx, j, "k must be <= the number of items");
-    if ((unsigned long long) j->na * (unsigned long long) j->i1 > 16777216ULL)
-        return acmd_fail(ctx, j, "items x k must not exceed 16777216 (about a minute of work)");
+    const unsigned long long subset_limit =
+        fv_limit_in_force(FSQL_LIMIT_SUBSET_WORK, SUBSET_MAX_WORK);
+    if ((unsigned long long) j->na * (unsigned long long) j->i1 > subset_limit) {
+        snprintf(err, sizeof err, "items x k must not exceed %llu (about a minute of work)", subset_limit);
+        return acmd_fail(ctx, j, err);
+    }
     for (size_t i = 0; i < j->nb; i++)
         if (!(j->b[i] >= 0.0 && j->b[i] <= 1.0)) return acmd_fail(ctx, j, "every upper_bounds entry must be in [0, 1]");
     for (int i = 4; i < argc; i++) {

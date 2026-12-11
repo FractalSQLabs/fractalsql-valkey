@@ -222,3 +222,22 @@ No source or binary from these projects is copied into this repository, the
 module, or its packages. License identifiers above come from each project's
 GitHub repository page; consult the project's own LICENSE file for the
 authoritative text. The images are pulled by the user at run time.
+
+-------------------------------------------------------------------------------
+
+### 7. fdlibm 5.3
+Component: exp, log, pow, sin and cos, linked through the FractalSQL core library
+Source: https://www.netlib.org/fdlibm/
+License: permissive notice, reproduced below
+
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+Developed at SunSoft, a Sun Microsystems, Inc. business.
+
+Copyright (C) 2004 by Sun Microsystems, Inc. All rights reserved.
+
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+
+Changes from the original distribution: the shared header was replaced and some
+bit shifts were rewritten so the code is well defined in C. Results are unchanged.

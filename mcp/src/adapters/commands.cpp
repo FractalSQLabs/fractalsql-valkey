@@ -58,6 +58,8 @@ namespace
         int         width = 0;          // Mat: required row width (0 = any)
         std::vector<std::string> oneOf; // allowed values (case-insensitive), empty = any
         bool        fromContext = false; // the caller's own state stands in when the caller names none
+        bool        always = false;      // the command requires this positional: its default is sent even when nothing follows
+        Json        fill = nullptr;      // the command's own value for a skipped positional that has no published default
 
         Prm&& O( Json d = nullptr ) && { req = false; def = std::move( d ); return std::move( *this ); }
         Prm&& KW( std::string k ) && { kw = std::move( k ); req = false; return std::move( *this ); }
@@ -65,6 +67,8 @@ namespace
         Prm&& OneOf( std::vector<std::string> v ) && { oneOf = std::move( v ); return std::move( *this ); }
         // Optional: the caller's own state stands in for it when the caller
         // does not name one.
+        Prm&& Always() && { always = true; return std::move( *this ); }
+        Prm&& Fill( Json v ) && { fill = std::move( v ); return std::move( *this ); }
         Prm&& Ctx() && { req = false; fromContext = true; return std::move( *this ); }
     };
 
@@ -425,7 +429,7 @@ namespace
         {
             const Prm& p = t.params[ i ];
             if( !p.kw.empty() ) continue;
-            if( p.kind == K::DimOf || p.kind == K::BytesOf || args.contains( p.name ) || p.fromContext )
+            if( p.kind == K::DimOf || p.kind == K::BytesOf || args.contains( p.name ) || p.fromContext || p.always )
                 lastProvided = static_cast<int>( i );
         }
         std::string firstGap;
@@ -444,10 +448,11 @@ namespace
                 continue;
             }
             if( p.req ) throw ToolError( ErrorClass::Schema, "missing required argument: " + p.name );
-            if( p.def.is_null() )
+            const Json& stand = p.def.is_null() ? p.fill : p.def;
+            if( stand.is_null() )
                 throw ToolError( ErrorClass::Schema, p.name + " is required when a later optional argument is given" );
             Prm tmp = p;
-            cmd.push_back( encodeOne( tmp, p.def, derived ) );
+            cmd.push_back( encodeOne( tmp, stand, derived ) );
         }
         // 3) keyword arguments
         for( const Prm& p : t.params )
@@ -886,8 +891,9 @@ namespace
                 "Pure retrieval, no model: K recommendations that are relevant and mutually diverse.",
                 { Key( "catalog_key", "Catalog corpus key." ), Vec( "query", "The query vector." ), Int( "k", "How many." ).KW( "K" ).O( 10 ), Key( "ids", kIds ).KW( "IDS" ) }, false );
             agent( "fractal_agent_data_analyst", "FRACTAL.AGENT.DATA_ANALYST",
-                "Natural-language question over hashes: the model writes a filter, the module validates and runs it under YOUR ACL, and the model analyses the rows. Uses a valkey-search index when it is loaded, otherwise scans the keys under a prefix. Needs a model.",
+                "Natural-language question over hashes: the model writes a filter and the module validates it. With auto_execute=true the module runs it under YOUR ACL and the model analyses the rows; otherwise the filter is returned for inspection and result_json and analysis are null. A module loaded with auto-execute off refuses auto_execute=true. Uses a valkey-search index when it is loaded, otherwise scans the keys under a prefix. Needs a model.",
                 { Str( "index", "The valkey-search index name (in scan mode: the key prefix, unless prefix is given)." ), Str( "question", "The question (1 to 4096 bytes)." ),
+                  Bool( "auto_execute", "Run the generated filter and analyse the rows. Default false. Also needs FSQL_MCP_ALLOW_AUTO_EXECUTE on this server." ).KW( "AUTO_EXECUTE" ).O( false ),
                   Int( "max_attempts", "Correction attempts (1 to 5)." ).KW( "MAX_ATTEMPTS" ), Int( "limit", "Most rows returned (1 to 100)." ).KW( "LIMIT" ),
                   JsonText( "context", kCtx ).KW( "CONTEXT" ),
                   Str( "mode", "auto uses valkey-search when it is loaded and scans otherwise; search requires valkey-search; scan never uses it." ).KW( "MODE" ).O( "auto" ).OneOf( { "auto", "search", "scan" } ),
@@ -969,21 +975,21 @@ namespace
             an( "fractal_dimension_dfa", "FRACTAL.DIM.DFA", "Detrended fluctuation analysis exponent of a series: about 0.5 for noise, above 1 for persistent trends.",
                 { Vec( "series", "The series, at least a few dozen samples." ) }, Out::Number );
             an( "fractal_dimension_drift", "FRACTAL.DIM.DRIFT", "Regime drift: the DFA exponent of the recent window against the baseline before it.",
-                { Vec( "series", "The series." ), Int( "win", "The recent window." ).O( 48 ) } );
+                { Vec( "series", "The series." ), Int( "win", "The recent window." ).O( 48 ).Always() } );
             an( "fractal_dimension_boxcount", "FRACTAL.DIM.BOXCOUNT", "Box-counting fractal dimension of a point cloud.",
                 { Mat( "points", "Points as equal-length rows." ), DimOf( "points" ) } );
             an( "fractal_periodogram", "FRACTAL.SERIES.PERIODOGRAM", "Dominant frequencies of a series: the strongest spectral peaks.",
                 { Vec( "series", "The series." ), Int( "max_peaks", "Most peaks to return." ).O( 8 ) } );
             an( "fractal_chunk_text", "FRACTAL.TEXT.CHUNK", "Split text into chunks of at most chunk_size characters (code points): a JSON array of {no, start, end, text}; start and end are character offsets, end exclusive. "
                 "chunk_mode paragraph (default) packs whole paragraphs, sentence packs whole sentences, fixed cuts every chunk_size - chunk_overlap characters; a paragraph or sentence longer than chunk_size is cut with chunk_overlap shared. Pure: no model, the same output on every FractalSQL host.",
-                { Str( "text", "The text to split." ), Int( "chunk_size", "Largest chunk in characters, 1 to 100000." ), Int( "chunk_overlap", "Characters shared by neighbouring pieces when a paragraph or sentence has to be cut, 0 to chunk_size - 1." ).O( 0 ),
+                { Str( "text", "The text to split." ), Int( "chunk_size", "Largest chunk in characters, 1 to 100000." ), Int( "chunk_overlap", "Characters shared by neighbouring pieces when a paragraph or sentence has to be cut, 0 to chunk_size - 1." ).O( 0 ).Always(),
                   Str( "chunk_mode", "paragraph, sentence or fixed." ).O( "paragraph" ) } );
             an( "fractal_change_point_detect", "FRACTAL.SERIES.CHANGEPOINT", "Indices where the series' behaviour changes.",
-                { Vec( "series", "The series." ), Int( "window", "Comparison window." ), Num( "threshold", "Sensitivity." ).O( 2.0 ), Int( "max_points", "Most indices to return." ).O( 16 ) } );
+                { Vec( "series", "The series." ), Int( "window", "Comparison window." ), Num( "threshold", "Sensitivity." ).O( 2.0 ).Always(), Int( "max_points", "Most indices to return." ).O( 16 ) } );
             an( "fractal_state_fingerprint", "FRACTAL.SERIES.FINGERPRINT", "A compact bit fingerprint of a vector (random-hyperplane hash); returns hex bytes.",
-                { Vec( "vector", "The vector." ), Int( "n_bits", "Fingerprint bits." ).O( 128 ), Int( "seed", "Seed." ).O( 0 ) }, Out::Hex );
+                { Vec( "vector", "The vector." ), Int( "n_bits", "Fingerprint bits." ).O( 128 ).Always(), Int( "seed", "Seed." ).O( 0 ) }, Out::Hex );
             an( "fractal_spectrogram_entropy", "FRACTAL.SERIES.SPECTROGRAM", "Spectral entropy per sliding frame: low for tonal signals, near 1 for noise.",
-                { Vec( "series", "The series." ), Int( "window", "Frame size (8 to 512)." ).O( 64 ), Int( "hop", "Step between frames." ).O( 32 ), Int( "max_frames", "Most frames." ).O( 4096 ) } );
+                { Vec( "series", "The series." ), Int( "window", "Frame size (8 to 512)." ).O( 64 ).Always(), Int( "hop", "Step between frames." ).O( 32 ).Always(), Int( "max_frames", "Most frames." ).O( 4096 ) } );
             an( "fractal_cycle_detect", "FRACTAL.CYCLE.DETECT", "Find a cycle in a stream of fingerprints (Brent's algorithm), tolerating a few differing bits.",
                 { HexList( "fingerprints", "Fingerprints as equal-length hex strings, in time order." ), BytesOf( "fingerprints" ), Int( "hamming_threshold", "Bits that may differ." ).O( 0 ) } );
             an( "fractal_tda_persistence_diagram", "FRACTAL.TDA.PERSISTENCE", "Persistent homology of a point cloud: H0 and H1 barcodes.",
@@ -999,7 +1005,7 @@ namespace
                 { Mat( "coords", "x,y,z rows." ).W( 3 ), UInts( "edges", "Node-index pairs, flat." ), Vec( "arc_lengths", "One arc length per edge." ) } );
             an( "fractal_optimize_portfolio", "FRACTAL.OPTIMIZE.PORTFOLIO", "Cardinality-constrained Sharpe maximisation by Stochastic Fractal Search.",
                 { Vec( "mu", "Expected returns." ), Mat( "cov", "The n x n covariance matrix." ), Int( "k", "At most this many assets." ),
-                  Int( "seed", "Repeatability." ).O(), Bool( "use_obl", "Opposition-based learning per trial (off by default)." ).O( false ),
+                  Int( "seed", "Repeatability." ).O().Fill( 0 ), Bool( "use_obl", "Opposition-based learning per trial (off by default)." ).O( false ),
                   Str( "diffusion_mode", "gaussian or levy." ).O( "gaussian" ).OneOf( { "gaussian", "levy" } ) }, Out::Auto, ToolClass::Expensive );
             an( "fractal_optimize_subset", "FRACTAL.OPTIMIZE.SUBSET", "Value-weighted k-subset allocation: maximise sum(weight x item_value) with at most k items weighted, each weight at most its upper bound, the weights summing to 1. prev_weights and turnover_penalty steer the search away from reallocating (rebalancing). Answers {score, weights}.",
                 { Vec( "item_values", "What each item is worth." ), Vec( "upper_bounds", "The most weight each item may take, 0 to 1." ), Int( "k", "At most this many items carry weight." ),
@@ -1068,11 +1074,11 @@ namespace
                  { Str( "entry_type", "A short label for the record." ), JsonText( "payload", "The record, a JSON object." ) }, false, false );
             ent( "fractal_audit_unpack", "FRACTAL.AUDIT.UNPACK", "Decode a persisted audit blob (hex) into its JSON.", { Hex( "blob", "The blob, hex." ) }, true, false );
             ent( "fractal_optimize_portfolio_multimodal", "FRACTAL.OPTIMIZE.MULTIMODAL", "Enterprise: several mutually different near-optimal portfolios.",
-                 { Vec( "mu", "Expected returns." ), Mat( "cov", "Covariance matrix." ), Int( "k", "At most this many assets." ), Int( "n_restarts", "Independent searches (1 to 64)." ).O( 8 ),
-                   Num( "overlap_threshold", "How much two portfolios may share (0 to 1)." ).O( 0.15 ), Num( "quality_frac", "How close to the best Sharpe (above 0, at most 1)." ).O( 0.9 ), Int( "seed", "Repeatability." ).O() },
+                 { Vec( "mu", "Expected returns." ), Mat( "cov", "Covariance matrix." ), Int( "k", "At most this many assets." ), Int( "n_restarts", "Independent searches (1 to 64)." ).O( 8 ).Always(),
+                   Num( "overlap_threshold", "How much two portfolios may share (0 to 1)." ).O( 0.15 ).Always(), Num( "quality_frac", "How close to the best Sharpe (above 0, at most 1)." ).O( 0.9 ).Always(), Int( "seed", "Repeatability." ).O() },
                  true, false, Out::Auto, ToolClass::Expensive );
             ent( "fractal_optimize_portfolio_multimodal_pareto", "FRACTAL.OPTIMIZE.MULTIMODAL.PARETO", "Enterprise: the non-dominated return-versus-risk front.",
-                 { Vec( "mu", "Expected returns." ), Mat( "cov", "Covariance matrix." ), Int( "k", "At most this many assets." ), Int( "n_restarts", "Independent searches." ).O( 8 ),
+                 { Vec( "mu", "Expected returns." ), Mat( "cov", "Covariance matrix." ), Int( "k", "At most this many assets." ), Int( "n_restarts", "Independent searches." ).O( 8 ).Always(),
                    Int( "max_front", "Largest front returned." ).O( 8 ), Int( "seed", "Repeatability." ).O() },
                  true, false, Out::Auto, ToolClass::Expensive );
 

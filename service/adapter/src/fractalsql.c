@@ -58,6 +58,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <Windows.h>
+#endif
 
 #include "fractalsql.h"
 #include "fractalsql_interrupt.h"
@@ -65,6 +70,74 @@
 #include "fractalsql_session.h" /* connection-scoped ctx registry for Discovery/Diversify */
 #include "fractalsql_parse.h"   /* parse_vector_csv prototype (shared with fractalsql_vector.c) */
 #include "fractalsql_enterprise.h" /* fractal_enterprise_lib_loaded/fractal_ledger_write_kind2/_sha256 */
+/* The work limits, if the host sets them. The engine holds them process-wide and reads them
+   without a lock, so they are set once, when this library is loaded, and every client of the
+   process shares the result. A value the engine refuses (not a number, or past the ceiling)
+   leaves the default in place; 0 restores the default. */
+#if defined(_WIN32)
+/* MSVC's init_seg pragma is ignored by the C compiler (warning C4157), so the
+   Windows build runs this from DllMain below -- the same once-per-load point
+   the ELF constructor gives on the other platforms. */
+static void fsql_apply_work_limits(void)
+#else
+__attribute__((constructor)) static void fsql_apply_work_limits(void)
+#endif
+{
+    static const struct { const char *env; fsql_limit_t which; } limits[] = {
+        { "FRACTALSQL_SEARCH_WORK_LIMIT", FSQL_LIMIT_SEARCH_WORK },
+        { "FRACTALSQL_SUBSET_WORK_LIMIT", FSQL_LIMIT_SUBSET_WORK },
+        { "FRACTALSQL_PERIODOGRAM_SAMPLES_LIMIT", FSQL_LIMIT_PERIODOGRAM_SAMPLES },
+        { "FRACTALSQL_FINGERPRINT_WORK_LIMIT", FSQL_LIMIT_FINGERPRINT_WORK },
+        { "FRACTALSQL_GEOMETRY_WORK_LIMIT", FSQL_LIMIT_GEOMETRY_WORK },
+    };
+    size_t i;
+    for (i = 0; i < sizeof limits / sizeof limits[0]; i++) {
+        const char *v = getenv(limits[i].env);
+        char *end = NULL;
+        unsigned long long n;
+        if (v == NULL || *v == '\0') continue;
+        n = strtoull(v, &end, 10);
+        if (end == v || *end != '\0' || fsql_limit_set(limits[i].which, (uint64_t)n) != FSQL_OK) {
+            fprintf(stderr, "fractalsql: %s is not a value the engine accepts; the default limit stands\n",
+                    limits[i].env);
+        }
+    }
+
+    /* What is in force, so the host's log records it: the extension runs inside the
+       database process, which keeps no ledger of its own. */
+    {
+        static const struct { const char *name; fsql_limit_t which; } in_force[] = {
+            { "search work", FSQL_LIMIT_SEARCH_WORK },
+            { "subset work", FSQL_LIMIT_SUBSET_WORK },
+            { "periodogram samples", FSQL_LIMIT_PERIODOGRAM_SAMPLES },
+            { "fingerprint work", FSQL_LIMIT_FINGERPRINT_WORK },
+            { "geometry work", FSQL_LIMIT_GEOMETRY_WORK },
+        };
+        size_t i;
+        fprintf(stderr, "fractalsql: work limits in force:");
+        for (i = 0; i < sizeof in_force / sizeof in_force[0]; i++) {
+            uint64_t v = 0;
+            if (fsql_limit_get(in_force[i].which, &v, NULL, NULL) == FSQL_OK) {
+                fprintf(stderr, " %s %llu", in_force[i].name, (unsigned long long)v);
+            }
+        }
+        fprintf(stderr, "\n");
+    }
+}
+
+#ifdef _WIN32
+/* The load-time hook the Windows build uses in place of the ELF constructor.
+   The work limits are process-wide and read without a lock, so they are set
+   once, here, when the adapter is loaded. */
+BOOL WINAPI DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved) {
+    (void)hModule;
+    (void)lpReserved;
+    if (fdwReason == DLL_PROCESS_ATTACH) {
+        fsql_apply_work_limits();
+    }
+    return TRUE;
+}
+#endif
 
 /* The covariance matrix is n*n doubles: the asset count is bounded (8192 is 512 MiB of matrix) so that n*n and n*n*8 cannot wrap a
  * size_t, whatever the input's length limits happen to be. */
@@ -85,10 +158,28 @@ clamp_to_int(long long v)
  *   search:      iterations x population_size x diffusion_factor x dim (about
  *                30 ns a unit, so 2^31 is roughly a minute);
  *   subset:      items x k (about 3 us a unit, 2^24 is roughly a minute);
- *   periodogram: series length, an FFT (2^20 is a few seconds). */
+ *   periodogram: series length, an FFT (2^20 is a few seconds).
+ * These are the defaults. The bound in force is the engine's, which the host
+ * may raise from the environment; fsql_limit_in_force() reads it, so the check
+ * this extension makes before the work and the check the engine makes agree. */
 #define SEARCH_MAX_WORK         (2147483648ULL)
 #define SUBSET_MAX_WORK         (16777216ULL)
 #define PERIODOGRAM_MAX_SAMPLES ((size_t) 1048576)
+
+/* The work limit in force for a bound. The engine holds the limit
+ * process-wide and the host may raise it from the environment, so the bound
+ * is read from the engine rather than kept here: the check this extension
+ * makes before the work and the check the engine makes then agree. The
+ * default stands if the engine cannot say which limit is in force. */
+static unsigned long long
+fsql_limit_in_force(fsql_limit_t which, unsigned long long dflt)
+{
+    uint64_t v = 0;
+    if (fsql_limit_get(which, &v, NULL, NULL) != FSQL_OK) {
+        return dflt;
+    }
+    return (unsigned long long)v;
+}
 
 #  define FRACTAL_EXPORT
 
@@ -97,7 +188,7 @@ clamp_to_int(long long v)
  * VERSION from this same #define via sed. Keeping both readers on one
  * #define avoids the UDF's self-reported version and the package
  * metadata's version silently drifting apart. */
-#define FSQL_VERSION "2.0.3"
+#define FSQL_VERSION "2.0.4"
 
 /* strncasecmp is POSIX (<strings.h>), not standard C. Used by
  * fractal_feedback_report's kind-string parser below. */
@@ -743,13 +834,15 @@ fractal_sfs_converge(UDF_INIT *initid, UDF_ARGS *args, char *result,
         *error = 1; return NULL;
     }
     /* Each factor is in range, but the cost is their product. */
+    const unsigned long long search_work_limit =
+        fsql_limit_in_force(FSQL_LIMIT_SEARCH_WORK, SEARCH_MAX_WORK);
     if ((unsigned long long) iterations * (unsigned long long) pop_size *
-        (unsigned long long) diff_factor * (unsigned long long) dim > SEARCH_MAX_WORK) {
+        (unsigned long long) diff_factor * (unsigned long long) dim > search_work_limit) {
         free(query); free(corpus);
         if (use_session) fractal_session_release_exclusive(session_id);
         SFS_INIT_ERROR(errbuf,
             "fractal_sfs_converge: search too large (iterations x population_size x "
-            "diffusion_factor x dim exceeds %llu)", SEARCH_MAX_WORK);
+            "diffusion_factor x dim exceeds %llu)", search_work_limit);
         *error = 1; return NULL;
     }
 
@@ -955,12 +1048,14 @@ fractal_sfs_converge_debug(UDF_INIT *initid, UDF_ARGS *args, char *result,
         *error = 1; return NULL;
     }
     /* Each factor is in range, but the cost is their product. */
+    const unsigned long long search_work_limit =
+        fsql_limit_in_force(FSQL_LIMIT_SEARCH_WORK, SEARCH_MAX_WORK);
     if ((unsigned long long) iterations * (unsigned long long) pop_size *
-        (unsigned long long) diff_factor * (unsigned long long) dim > SEARCH_MAX_WORK) {
+        (unsigned long long) diff_factor * (unsigned long long) dim > search_work_limit) {
         free(query);
         SFS_INIT_ERROR(errbuf,
             "fractal_sfs_converge_debug: search too large (iterations x population_size x "
-            "diffusion_factor x dim exceeds %llu)", SEARCH_MAX_WORK);
+            "diffusion_factor x dim exceeds %llu)", search_work_limit);
         *error = 1; return NULL;
     }
 
@@ -2802,7 +2897,9 @@ fractal_periodogram(UDF_INIT *initid, UDF_ARGS *args, char *result,
     if (!parse_vector_csv(args->args[0], args->lengths[0], &series, &n, errbuf)) {
         *error = 1; return NULL;
     }
-    if (n > PERIODOGRAM_MAX_SAMPLES) { free(series); *error = 1; return NULL; }
+    const unsigned long long periodogram_limit =
+        fsql_limit_in_force(FSQL_LIMIT_PERIODOGRAM_SAMPLES, PERIODOGRAM_MAX_SAMPLES);
+    if ((unsigned long long) n > periodogram_limit) { free(series); *error = 1; return NULL; }
     /* The core's own bound: *out_n_peaks = min(max_peaks, floor(n/2)),
      * so clamping the cap to n/2 changes no result. The allocation and
      * the cap the core is given are the same number. */
@@ -2978,7 +3075,8 @@ fractal_spectrogram_entropy(UDF_INIT *initid, UDF_ARGS *args, char *result,
 #define FINGERPRINT_MAX_BITS  ((long long) FINGERPRINT_MAX_BYTES * 8LL)
 /* Most random draws one fingerprint (n_bits x vector length) may cost: about
  * 4 ns each, so 2^28 is roughly a second, and the loop cannot be interrupted.
- * The same bound as the core's. */
+ * The same bound as the core's. This is the default; the bound in force is the
+ * engine's, which the host may raise from the environment. */
 #define FINGERPRINT_MAX_WORK  (268435456LL)
 
 FRACTAL_EXPORT bool
@@ -3034,7 +3132,11 @@ fractal_state_fingerprint(UDF_INIT *initid, UDF_ARGS *args, char *result,
     if (!parse_vector_csv(args->args[0], args->lengths[0], &v, &dim, errbuf)) {
         *error = 1; return NULL;
     }
-    if (dim > 0 && n_bits > FINGERPRINT_MAX_WORK / (long long) dim) { free(v); *error = 1; return NULL; }
+    const unsigned long long fingerprint_limit =
+        fsql_limit_in_force(FSQL_LIMIT_FINGERPRINT_WORK, FINGERPRINT_MAX_WORK);
+    if (dim > 0 && (unsigned long long) n_bits > fingerprint_limit / (unsigned long long) dim) {
+        free(v); *error = 1; return NULL;
+    }
     n_bytes = ((size_t) n_bits + 7) / 8;
     out = malloc(n_bytes);
     if (out == NULL) { free(v); *error = 1; return NULL; }
@@ -3414,7 +3516,9 @@ fractal_optimize_subset(UDF_INIT *initid, UDF_ARGS *args, char *result,
     if ((size_t) k > n_items) {
         free(item_values); free(upper_bounds); *error = 1; return NULL;
     }
-    if ((unsigned long long) n_items * (unsigned long long) k > SUBSET_MAX_WORK) {
+    const unsigned long long subset_limit =
+        fsql_limit_in_force(FSQL_LIMIT_SUBSET_WORK, SUBSET_MAX_WORK);
+    if ((unsigned long long) n_items * (unsigned long long) k > subset_limit) {
         free(item_values); free(upper_bounds); *error = 1; return NULL;
     }
 

@@ -438,16 +438,17 @@ fv_daemon_reason(const char *prompt, const char *context_json,
 #define FV_AUDIT_MAX_PAYLOAD (1u << 20)
 static long long g_audit_quiet_until;      /* CLOCK_MONOTONIC seconds; atomic access */
 
-void
-fv_daemon_audit(const char *entry_type, const char *payload_json, size_t payload_len)
+/* The write itself. Returns 1 when the record reached the daemon. */
+static int
+audit_write(const char *entry_type, const char *payload_json, size_t payload_len)
 {
     if (!g_configured || entry_type == NULL || payload_json == NULL || payload_len == 0 ||
         payload_len > FV_AUDIT_MAX_PAYLOAD)
-        return;
+        return 0;
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     long long now = (long long) ts.tv_sec;
-    if (now < __atomic_load_n(&g_audit_quiet_until, __ATOMIC_RELAXED)) return;
+    if (now < __atomic_load_n(&g_audit_quiet_until, __ATOMIC_RELAXED)) return 0;
 
     fv_darg a[2];
     memset(a, 0, sizeof a);
@@ -459,6 +460,40 @@ fv_daemon_audit(const char *entry_type, const char *payload_json, size_t payload
     int ok = daemon_call("fractal_audit_log", 's', a, 2, &res, err, sizeof err) == 0 && res.status == FSQ_OK;
     if (!ok) __atomic_store_n(&g_audit_quiet_until, now + FV_AUDIT_QUIET_S, __ATOMIC_RELAXED);
     free(res.bytes);
+    return ok;
+}
+
+/* The work limits in force, waiting to be recorded in the daemon's ledger. The module loads
+ * before the daemon may be up, so the record waits for a call that reaches it. */
+static char   g_limit_record[512];
+static size_t g_limit_record_len;
+static int    g_limit_record_pending;
+
+static void
+flush_limit_record(void)
+{
+    if (!g_limit_record_pending || !g_configured) return;
+    if (audit_write("work_limit", g_limit_record, g_limit_record_len)) {
+        g_limit_record_pending = 0;
+    }
+}
+
+void
+fv_daemon_audit_limits(const char *payload_json, size_t payload_len)
+{
+    if (payload_json == NULL || payload_len == 0 || payload_len >= sizeof g_limit_record) return;
+    memcpy(g_limit_record, payload_json, payload_len);
+    g_limit_record_len = payload_len;
+    g_limit_record_pending = 1;
+    flush_limit_record();
+}
+
+int
+fv_daemon_audit(const char *entry_type, const char *payload_json, size_t payload_len)
+{
+    /* The configuration record goes first: it is the oldest thing to say. */
+    flush_limit_record();
+    return audit_write(entry_type, payload_json, payload_len);
 }
 
 /* Worker-side query generation for FRACTAL.AGENT.DATA_ANALYST: the daemon's text-to-query "generate" tier

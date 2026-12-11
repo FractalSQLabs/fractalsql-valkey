@@ -59,6 +59,11 @@ except FvError as e:
     k.done()
 
 k.section("3. The index")
+# An index outlives its corpus key, so remove one left by an earlier run.
+try:
+    k.c.call("FRACTAL.INDEX.DROP", KEY, "demo_chunks")
+except FvError:
+    pass
 en = k.js("FRACTAL.INDEX.ENSURE", KEY, "demo_chunks", "DIM", str(dim), "VECTOR_FORMAT", "FP32")
 k.show("ensure", "%s, %d rows, status %s" % (en["action"], en["rows"], en["status"]))
 k.expect("the index was created", en["action"] == "created" and en["rows"] == len(passages))

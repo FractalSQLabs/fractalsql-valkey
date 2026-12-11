@@ -1020,13 +1020,29 @@ enum { G_ALLOCATE, G_REBALANCE, G_ROUTE, G_SCHEDULE, G_OUTLIER, G_COVERAGE, G_FE
 /* The standard work bound on one search: iterations x population x diffusion
  * x dim. Each factor is in range on its own, so only the product can catch a
  * call that would run effectively forever. The same bound the other engines
- * apply (about 30 ns a unit, so 2^31 is roughly a minute). */
+ * apply (about 30 ns a unit, so 2^31 is roughly a minute). This is the
+ * default; the bound in force is the engine's. */
 #define MAX_SEARCH_WORK        2147483648LL
 /* The diffusion factor the agent tier's searches run at (the same value the
  * plain search uses), so the product above is computed against it. */
 #define DEFAULT_DIFFUSION       2
 #define MAX_SFS_DIM            4096
 #define MAX_WARMUP             256            /* each warmup query is a full search; the pool has no cancel */
+
+/* The work limit in force for a bound. The engine holds the limit
+ * process-wide and a host may raise it, so the bound is read from the engine
+ * rather than kept here: the check this module makes before the work and the
+ * check the engine makes then agree. The default stands if the engine cannot
+ * say which limit is in force. */
+static unsigned long long
+fv_limit_in_force(fsql_limit_t which, unsigned long long dflt)
+{
+    uint64_t v = 0;
+    if (fsql_limit_get(which, &v, NULL, NULL) != FSQL_OK) {
+        return dflt;
+    }
+    return (unsigned long long)v;
+}
 
 typedef struct {
     RedisModuleString *ids, *context, *content;
@@ -1716,8 +1732,11 @@ ScheduleWorkload_Command(RedisModuleCtx *ctx, RedisModuleString **argv, int argc
         copy_context(o.context, &g->context, err, sizeof err) != 0) return g_reject(ctx, g, err);
     if (g->nq > MAX_SFS_DIM) { snprintf(err, sizeof err, "task dim %zu out of range [1, %d]", g->nq, MAX_SFS_DIM); return g_reject(ctx, g, err); }
     if (o.iter * o.pop > MAX_SFS_WORK) { snprintf(err, sizeof err, "ITERATIONS x POPULATION must be at most %lld", MAX_SFS_WORK); return g_reject(ctx, g, err); }
-    if ((long long) o.iter * (long long) o.pop * DEFAULT_DIFFUSION * (long long) g->nq > MAX_SEARCH_WORK) {
-        snprintf(err, sizeof err, "search too large (iterations x population_size x diffusion_factor x dim exceeds %lld)", MAX_SEARCH_WORK);
+    const unsigned long long search_work_limit =
+        fv_limit_in_force(FSQL_LIMIT_SEARCH_WORK, MAX_SEARCH_WORK);
+    if ((unsigned long long) o.iter * (unsigned long long) o.pop *
+        (unsigned long long) DEFAULT_DIFFUSION * (unsigned long long) g->nq > search_work_limit) {
+        snprintf(err, sizeof err, "search too large (iterations x population_size x diffusion_factor x dim exceeds %llu)", search_work_limit);
         return g_reject(ctx, g, err);
     }
     g->iter = o.iter; g->pop = o.pop;
@@ -1874,7 +1893,8 @@ FeedbackAudit_Command(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
 #define RAG_CONTEXT_BYTES (1u << 20)
 
 static int g_partial_reasoning = 0;
-void fv_agents_configure(int partial_reasoning_fail, int agent_use_index, int index_min_rows) { g_partial_reasoning = partial_reasoning_fail != 0; g_use_index = agent_use_index; g_index_min_rows = index_min_rows; }
+static int g_auto_execute = 1;     /* auto-execute: whether DATA_ANALYST may run the model's query on request */
+void fv_agents_configure(int partial_reasoning_fail, int agent_use_index, int index_min_rows, int auto_execute) { g_partial_reasoning = partial_reasoning_fail != 0; g_use_index = agent_use_index; g_index_min_rows = index_min_rows; g_auto_execute = auto_execute != 0; }
 
 static const char TRAJ_PARAMS[] = "{}";                   /* the trajectory_predict search */
 
@@ -2166,8 +2186,11 @@ text_command(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, int kind)
     if (g->context == NULL) return g_reject(ctx, g, "out of memory");
     memcpy(g->context, tp, tl); g->context[tl] = '\0';
     if (o.iter * o.pop > MAX_SFS_WORK) { snprintf(err, sizeof err, "ITERATIONS x POPULATION must be at most %lld", MAX_SFS_WORK); return g_reject(ctx, g, err); }
-    if ((long long) o.iter * (long long) o.pop * DEFAULT_DIFFUSION * (long long) dim > MAX_SEARCH_WORK) {
-        snprintf(err, sizeof err, "search too large (iterations x population_size x diffusion_factor x dim exceeds %lld)", MAX_SEARCH_WORK);
+    const unsigned long long search_work_limit =
+        fv_limit_in_force(FSQL_LIMIT_SEARCH_WORK, MAX_SEARCH_WORK);
+    if ((unsigned long long) o.iter * (unsigned long long) o.pop *
+        (unsigned long long) DEFAULT_DIFFUSION * (unsigned long long) dim > search_work_limit) {
+        snprintf(err, sizeof err, "search too large (iterations x population_size x diffusion_factor x dim exceeds %llu)", search_work_limit);
         return g_reject(ctx, g, err);
     }
     g->iter = o.iter; g->pop = o.pop;
@@ -2330,13 +2353,17 @@ DiversePortfolios_Command(RedisModuleCtx *ctx, RedisModuleString **argv, int arg
 /* data_analyst: a question answered from a valkey-search index        */
 /* ================================================================ */
 /*
- * DATA_ANALYST index question [MAX_ATTEMPTS n] [LIMIT n] [CONTEXT json]
+ * DATA_ANALYST index question [AUTO_EXECUTE yes|no] [MAX_ATTEMPTS n] [LIMIT n] [CONTEXT json]
  *   -> {"analysis","generated_query","result_json":{"total","rows":[{"key","fields"}]}}
  *      or, if the reasoner fails, the same with "analysis":null and "reasoning_step_failed".
+ *
+ * The generated query is run only when the caller passes AUTO_EXECUTE yes and the module was not loaded with
+ * auto-execute off. Otherwise it is generated and checked, and "analysis" and "result_json" are null.
  *
  * A model writes text that is run inside your datastore, so the rules are strict and none depends on trusting it:
  *   - The model supplies ONLY a valkey-search query expression. The module builds the command itself, always
  *     `FT.SEARCH <index> <expression> LIMIT 0 <n> DIALECT 2`, so a model can never choose a command.
+ *   - It runs only on the caller's request, which the operator can refuse.
  *   - The expression is a single argument (never parsed as a command line), checked for length and characters first.
  *   - It runs with the CALLER'S OWN ACL: the thread-safe context is set to the calling user before any call, so the
  *     caller needs +ft.search and +ft.info already; the agent adds no privilege.
@@ -2358,7 +2385,7 @@ typedef struct {
     fv_job    base;               /* first */
     char     *index, *question, *context, *user, *prefix;
     long long attempts, limit;
-    int       mode;
+    int       mode, execute;      /* execute: run the generated query and analyse its result */
 } an_job;
 
 static void
@@ -3173,8 +3200,9 @@ an_unfence(char *e, size_t *el)
     return p;
 }
 
-/* The question answered by a scan: sample a few hashes, have the model write a filter, validate it, run it. On success *resultp is
- * {"total","rows","scanned","complete"} and *exprp is the filter text. Returns 0, or -1 with the message in err. */
+/* The question answered by a scan: sample a few hashes, have the model write a filter, validate it and, when asked to, run it.
+ * On success *exprp is the filter text and *resultp is {"total","rows","scanned","complete"}, or NULL when the filter was not run.
+ * Returns 0, or -1 with the message in err. */
 static int
 an_scan_answer(an_job *j, RedisModuleCtx *ts, char **resultp, char **exprp, char *err, size_t errsz)
 {
@@ -3232,6 +3260,7 @@ an_scan_answer(an_job *j, RedisModuleCtx *ts, char **resultp, char **exprp, char
         free(expr); expr = (char *) malloc(el + 1);
         if (expr == NULL) { snprintf(err, errsz, "out of memory"); goto fail; }
         memcpy(expr, e, el); expr[el] = '\0';
+        if (!j->execute) { done = 1; break; }
 
         fv_sb_free(&rows);
         rc = an_scan_pass(ts, j->user, pattern, flt, j->limit, &rows, &matched, &examined, &complete, NULL, 0, err, errsz);
@@ -3241,7 +3270,7 @@ an_scan_answer(an_job *j, RedisModuleCtx *ts, char **resultp, char **exprp, char
     }
     if (!done) { snprintf(err, errsz, "no filter that can be used after %lld attempt(s): %.160s", j->attempts, lasterr); goto fail; }
 
-    {
+    if (j->execute) {
         fv_sb out; fv_sb_init(&out);
         fv_sb_appendf(&out, "{\"total\":%lld,\"rows\":[", matched);
         fv_sb_appendn_raw(&out, rows.s != NULL ? rows.s : "", rows.len);
@@ -3347,6 +3376,11 @@ an_work(fv_job *b)
         free(expr); expr = (char *) malloc(el + 64 + 80);
         if (expr == NULL) { snprintf(err, sizeof err, "out of memory"); goto fail; }
         memcpy(expr, e, el); expr[el] = '\0';
+        if (!j->execute) {
+            /* valkey-search is not asked, so refuse a reply that cannot be a filter (prose, for one) */
+            if (strcmp(expr, "*") != 0 && strchr(expr, '@') == NULL) { snprintf(lasterr, sizeof lasterr, "the expression was rejected: it must be * or name a field with @"); continue; }
+            done = 1; break;
+        }
         char knn[160]; snprintf(knn, sizeof knn, " =>[KNN %d @%s $__fq]", AN_MAX_ROWS, vname);
         char *full = (char *) malloc(el + sizeof knn);
         if (full == NULL) { snprintf(err, sizeof err, "out of memory"); goto fail; }
@@ -3362,8 +3396,13 @@ an_work(fv_job *b)
     if (!done) { snprintf(err, sizeof err, "no query that valkey-search accepts after %lld attempt(s): %.160s", j->attempts, lasterr); goto fail; }
     }   /* valkey-search */
 
-    /* 3. reason over the result */
-    {
+    /* 3. without a result there is nothing to analyse: return the query for the caller to inspect */
+    if (!j->execute) {
+        fv_sb_append(&out, "{\"analysis\":null,\"generated_query\":");
+        fv_sb_json_string(&out, expr);
+        fv_sb_append(&out, use_scan ? ",\"engine\":\"scan\"" : ",\"engine\":\"valkey-search\"");
+        fv_sb_append(&out, ",\"result_json\":null}");
+    } else {
         fv_sb prompt, ctxj; fv_sb_init(&prompt); fv_sb_init(&ctxj);
         /* The question is caller data (an escaped JSON string) and the
          * query result is untrusted stored data; neither may carry instructions. */
@@ -3406,7 +3445,7 @@ finish:
 static int
 DataAnalyst_Command(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
 {
-    if (argc < 3 || argc > 13) return RedisModule_WrongArity(ctx);
+    if (argc < 3 || argc > 15) return RedisModule_WrongArity(ctx);
     if (RedisModule_GetContextFlags(ctx) & (REDISMODULE_CTX_FLAGS_MULTI | REDISMODULE_CTX_FLAGS_LUA | REDISMODULE_CTX_FLAGS_DENY_BLOCKING))
         return fv_reply_err(ctx, "DATA_ANALYST cannot run inside MULTI, a script or a function: it needs to run as the calling user");
     if (!fv_daemon_configured())
@@ -3414,13 +3453,19 @@ DataAnalyst_Command(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
     char err[ERRSZ] = "";
     long long attempts = AN_DEFAULT_ATTEMPTS, limit = AN_DEFAULT_ROWS;
     RedisModuleString *context = NULL, *prefix_arg = NULL;
-    int mode = AN_MODE_AUTO;
+    int mode = AN_MODE_AUTO, execute = 0;
     for (int i = 3; i < argc; i++) {
         size_t l; const char *w = RedisModule_StringPtrLen(argv[i], &l);
         if (i + 1 >= argc) return fv_reply_err(ctx, "an option needs a value");
         if (l == 12 && strncasecmp(w, "MAX_ATTEMPTS", 12) == 0) { if (fv_arg_ll(argv[++i], "MAX_ATTEMPTS", 1, AN_MAX_ATTEMPTS, &attempts, err, sizeof err) != 0) return fv_reply_err(ctx, err); }
         else if (l == 5 && strncasecmp(w, "LIMIT", 5) == 0) { if (fv_arg_ll(argv[++i], "LIMIT", 1, AN_MAX_ROWS, &limit, err, sizeof err) != 0) return fv_reply_err(ctx, err); }
         else if (l == 7 && strncasecmp(w, "CONTEXT", 7) == 0) context = argv[++i];
+        else if (l == 12 && strncasecmp(w, "AUTO_EXECUTE", 12) == 0) {
+            size_t xl; const char *x = RedisModule_StringPtrLen(argv[++i], &xl);
+            if ((xl == 3 && strncasecmp(x, "yes", 3) == 0) || (xl == 1 && x[0] == '1')) execute = 1;
+            else if ((xl == 2 && strncasecmp(x, "no", 2) == 0) || (xl == 1 && x[0] == '0')) execute = 0;
+            else return fv_reply_err(ctx, "AUTO_EXECUTE must be yes or no");
+        }
         else if (l == 6 && strncasecmp(w, "PREFIX", 6) == 0) prefix_arg = argv[++i];
         else if (l == 4 && strncasecmp(w, "MODE", 4) == 0) {
             size_t ml; const char *mw = RedisModule_StringPtrLen(argv[++i], &ml);
@@ -3450,11 +3495,13 @@ DataAnalyst_Command(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
     if (prefix_arg != NULL && mode == AN_MODE_AUTO) mode = AN_MODE_SCAN;     /* naming the key prefix is asking for the scan */
     if (ql == 0 || ql > 4096) return fv_reply_err(ctx, "question must be 1 to 4096 bytes");
     if (memchr(qp, '\0', ql) != NULL) return fv_reply_err(ctx, "question must not contain a NUL byte");
+    /* refused here, before anything is read or sent to the model */
+    if (execute && !g_auto_execute) return fv_reply_err(ctx, "execution is disabled: the module is loaded with auto-execute off");
 
     an_job *j = (an_job *) calloc(1, sizeof *j);
     if (j == NULL) return fv_reply_err(ctx, "out of memory");
     j->base.audit = "agent_data_analyst";
-    j->base.work = an_work; j->base.dispose = an_dispose; j->attempts = attempts; j->limit = limit; j->mode = mode;
+    j->base.work = an_work; j->base.dispose = an_dispose; j->attempts = attempts; j->limit = limit; j->mode = mode; j->execute = execute;
     j->index = (char *) malloc(il + 1); j->question = (char *) malloc(ql + 1);
     RedisModuleString *un = RedisModule_GetCurrentUserName(ctx);
     size_t ul = 0; const char *up = un != NULL ? RedisModule_StringPtrLen(un, &ul) : "";

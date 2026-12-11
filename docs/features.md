@@ -103,7 +103,7 @@ argument reference, real example output, and notes.
 | `FRACTAL.AGENT.SCHEDULE_WORKLOAD` | SFS refine + nearest node → reasoning rationale | ✓ |
 | `FRACTAL.AGENT.OUTLIER_INTERCEPT` | distance-to-bad-state safety barrier → reasoning justification | ✓ |
 | `FRACTAL.AGENT.PATIENT_DETERIORATION_TRIAGE` | cohort search + drift on the change → reasoning triage | ✓ |
-| `FRACTAL.AGENT.DATA_ANALYST` | question → filter → result → analysis (valkey-search index, or a bounded scan of a key prefix when it is not loaded) | ✓ |
+| `FRACTAL.AGENT.DATA_ANALYST` | question → filter → result → analysis, run on request (`AUTO_EXECUTE yes`; valkey-search index, or a bounded scan of a key prefix when it is not loaded) | ✓ |
 | `FRACTAL.AGENT.RECALL_HYBRID` | cohort-restricted vector recall | — |
 | `FRACTAL.AGENT.RECOMMEND_DIVERSE` | repulsion-diverse top-k | — |
 | `FRACTAL.AGENT.FEEDBACK_AUDIT` | diversify loop + collapse diagnostics | — |
