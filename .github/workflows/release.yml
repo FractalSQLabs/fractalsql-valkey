@@ -419,7 +419,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   # ------------------------------------------------------------------
-  # macOS: fractalsql.dylib for Intel (macos-15-intel) + Apple Silicon
+  # macOS: fractalsql.dylib for Intel (cross-built, checked under Rosetta) + Apple Silicon
   # (macos-15). Valkey modules load via `loadmodule <absolute-path>`
   # so install path is user-chosen.
   #
@@ -434,7 +434,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15-intel
+          - runner: macos-15
             platform_tag: osx_amd64
           - runner: macos-15
             platform_tag: osx_arm64
@@ -450,13 +450,18 @@ jobs:
           set -euo pipefail
           # The Makefile's Darwin branch links include/darwin-<arch>/ and
           # exports only RedisModule_OnLoad.
-          make
+          if [ "${{ matrix.platform_tag }}" = osx_amd64 ]; then
+              make FSQL_PLATFORM=darwin-x86_64 CC="clang -arch x86_64"
+              lipo -info fractalsql.so | grep -q x86_64 || { echo "FAIL: not an x86_64 module" >&2; exit 1; }
+          else
+              make
+          fi
           OUT_DIR="dist/${{ matrix.platform_tag }}"
           mkdir -p "${OUT_DIR}"
           cp fractalsql.so "${OUT_DIR}/fractalsql.dylib"
           ls -l "${OUT_DIR}/fractalsql.dylib"
 
-      # The MCP server is plain C++17 and links only OpenSSL, so each runner builds its own architecture natively.
+      # The MCP server is plain C++17 and links only OpenSSL, built on macos-15 for both architectures (x86_64 is a cross build).
       # OpenSSL is linked DYNAMICALLY against Homebrew's openssl@3, which Homebrew patches; none of it is shipped
       # in the zip, and the user needs openssl@3 installed. Its keg-only prefix is passed explicitly (CPPEXTRA and
       # LDEXTRA). -mmacosx-version-min=13.3 because Apple's libc++ marks std::to_chars on a double unavailable
@@ -464,10 +469,17 @@ jobs:
       - name: Build fractalsql-valkey-mcp
         run: |
           set -euo pipefail
-          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
-          SSL="$(brew --prefix openssl@3)"
+          if [ "${{ matrix.platform_tag }}" = osx_amd64 ]; then
+              bash scripts/ci/build_openssl_x86_64.sh
+              SSL=/usr/local/opt/openssl@3
+              ARCHFLAGS_X="-arch x86_64"
+          else
+              brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+              SSL="$(brew --prefix openssl@3)"
+              ARCHFLAGS_X=""
+          fi
           make -C mcp clean || true
-          make -C mcp CXXFLAGS="-O2 -mmacosx-version-min=13.3" CPPEXTRA="-I${SSL}/include" LDEXTRA="-L${SSL}/lib"
+          make -C mcp CXXFLAGS="-O2 -mmacosx-version-min=13.3 ${ARCHFLAGS_X}" CPPEXTRA="-I${SSL}/include" LDEXTRA="-L${SSL}/lib"
           # OpenSSL must be linked as a shared library from Homebrew's openssl@3 (not folded in statically), and the
           # binary must need nothing else outside the system.
           LIBS="$(otool -L mcp/fractalsql-valkey-mcp | tail -n +2 | awk '{print $1}')"

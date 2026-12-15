@@ -55,21 +55,37 @@ jobs:
     name: macos ${{ matrix.arch }} gates
     if: github.event_name != 'schedule'
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: ${{ matrix.arch == 'amd64' && 40 || 20 }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - { arch: arm64, runner: macos-15 }
-          - { arch: amd64, runner: macos-15-intel }
+          # Intel: the same runner under Rosetta, with an x86_64 valkey and OpenSSL built from source.
+          - { arch: amd64, runner: macos-15 }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
       - name: Install valkey
+        if: matrix.arch == 'arm64'
         run: |
           brew install valkey
           valkey-server --version
+      - name: Build x86_64 valkey and OpenSSL (Intel)
+        if: matrix.arch == 'amd64'
+        run: |
+          set -euo pipefail
+          bash scripts/ci/build_openssl_x86_64.sh
+          bash scripts/ci/build_valkey_x86_64.sh "${RUNNER_TEMP}/valkey-x86_64"
+          echo "${RUNNER_TEMP}/valkey-x86_64" >> "$GITHUB_PATH"
+          echo "OPENSSL_PREFIX=/usr/local/opt/openssl@3" >> "$GITHUB_ENV"
+          echo "FSQ_OPENSSL_DIR=/usr/local/opt/openssl@3" >> "$GITHUB_ENV"
       - name: Gates
-        run: ./build_test.sh
+        run: |
+          if [ "${{ matrix.arch }}" = amd64 ]; then
+              arch -x86_64 /bin/bash ./build_test.sh
+          else
+              ./build_test.sh
+          fi
 
   # Valkey 8.0 and 8.1, which the README's compatibility table promises.
   # The distro package is 7.2, so these run the official images.

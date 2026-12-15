@@ -363,22 +363,36 @@ jobs:
           valkey-cli shutdown nosave || true
           echo "ok: macOS MCP server built, found its locks beside the binary, answered a live tool call"
 
-  # Intel macOS, built natively on the Intel runner as release.yml builds it. No live server here (Homebrew has no
-  # Intel bottles for valkey): the checks are the architecture, the linked libraries, and that it runs with its lock
-  # files beside it.
+  # Intel macOS, cross-built on Apple Silicon as release.yml builds it and run under Rosetta: the module is loaded
+  # into an x86_64 valkey-server built from source, and the MCP server runs with its lock files beside it.
   macos-mcp-intel:
     name: macOS x86_64 — MCP build + run
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - name: Build the module for x86_64 and load it
+        run: |
+          set -euo pipefail
+          bash scripts/ci/build_openssl_x86_64.sh
+          BIN="${RUNNER_TEMP}/valkey-x86_64"
+          bash scripts/ci/build_valkey_x86_64.sh "${BIN}"
+          make FSQL_PLATFORM=darwin-x86_64 CC="clang -arch x86_64"
+          lipo -info fractalsql.so | grep -q x86_64 || { echo "FAIL: not an x86_64 module"; exit 1; }
+          "${BIN}/valkey-server" --daemonize yes --port 6379 --save "" --loadmodule "${PWD}/fractalsql.so"
+          for i in $(seq 1 30); do
+              "${BIN}/valkey-cli" ping >/dev/null 2>&1 && break
+              sleep 1
+          done
+          "${BIN}/valkey-cli" MODULE LIST | grep -i fractal
+          VALKEY_CLI="${BIN}/valkey-cli" bash tests/smoke.sh
+          "${BIN}/valkey-cli" shutdown nosave || true
       - name: Build + run fractalsql-valkey-mcp
         run: |
           set -euo pipefail
-          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
-          SSL="$(brew --prefix openssl@3)"
+          SSL=/usr/local/opt/openssl@3
           make -C mcp clean || true
-          make -C mcp CXXFLAGS="-O2 -mmacosx-version-min=13.3" CPPEXTRA="-I${SSL}/include" LDEXTRA="-L${SSL}/lib"
+          make -C mcp CXXFLAGS="-arch x86_64 -O2 -mmacosx-version-min=13.3" CPPEXTRA="-I${SSL}/include" LDEXTRA="-L${SSL}/lib"
           lipo -info mcp/fractalsql-valkey-mcp | grep -q x86_64 || { echo "FAIL: not an x86_64 binary"; exit 1; }
           # OpenSSL is linked dynamically from Homebrew's openssl@3: the binary must need nothing else outside the system.
           otool -L mcp/fractalsql-valkey-mcp
